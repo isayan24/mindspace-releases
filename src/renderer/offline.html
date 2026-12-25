@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MindSpace — Connection Offline</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" />
+  <script>
+    if (new URLSearchParams(location.search).get('theme') === 'light') {
+      document.documentElement.dataset.theme = 'light';
+    }
+  </script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0b0b;
+      --well: #0e0e0e;
+      --panel: #121212;
+      --ink: #ededed;
+      --muted: #a3a3a3;
+      --soft: #999999;
+      --line: rgba(255, 255, 255, 0.14);
+      --grid-line: rgba(255, 255, 255, 0.035);
+      --accent: #f08a59;
+      --accent-2: #f4a37b;
+      --on-accent: #0b0b0b;
+      --accent-wash: rgba(240, 138, 89, 0.12);
+      --sky:
+        radial-gradient(ellipse 70% 55% at 28% -10%, rgba(255, 255, 255, 0.09), transparent 62%),
+        linear-gradient(180deg, #141414 0%, #0b0b0b 38%, #070707 100%);
+      --reg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 9'%3E%3Cpath d='M4.5 0v9M0 4.5h9' stroke='%23999999' stroke-width='1'/%3E%3C/svg%3E");
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f5f5f3;
+      --well: #f2f2f0;
+      --panel: #ffffff;
+      --ink: #111111;
+      --muted: #4f4f4f;
+      --soft: #5f5f5f;
+      --line: rgba(0, 0, 0, 0.14);
+      --grid-line: rgba(0, 0, 0, 0.045);
+      --accent: #bf4520;
+      --accent-2: #a63a1a;
+      --on-accent: #ffffff;
+      --accent-wash: rgba(191, 69, 32, 0.08);
+      --sky:
+        radial-gradient(ellipse 70% 60% at 28% -10%, #ffffff 0%, transparent 65%),
+        linear-gradient(180deg, #fafaf9 0%, #f5f5f3 50%, #f1f1ef 100%);
+      --reg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 9'%3E%3Cpath d='M4.5 0v9M0 4.5h9' stroke='%235f5f5f' stroke-width='1'/%3E%3C/svg%3E");
+    }
+    .logo-light,
+    [data-theme="light"] .logo-dark {
+      display: none;
+    }
+    [data-theme="light"] .logo-light {
+      display: inline;
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    body {
+      font-family: "Geist", system-ui, -apple-system, sans-serif;
+      background: var(--sky);
+      background-color: var(--bg);
+      color: var(--ink);
+      display: flex;
+      min-height: 100vh;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+      position: relative;
+      -webkit-font-smoothing: antialiased;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background-image:
+        linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+      background-size: 32px 32px;
+      mask-image: radial-gradient(ellipse 95% 75% at 50% 15%, #000 35%, transparent 85%);
+      -webkit-mask-image: radial-gradient(ellipse 95% 75% at 50% 15%, #000 35%, transparent 85%);
+    }
+    .card {
+      position: relative;
+      z-index: 1;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 0px;
+      max-width: 460px;
+      width: 100%;
+      text-align: left;
+    }
+    .card::before,
+    .card::after {
+      content: "";
+      position: absolute;
+      width: 9px;
+      height: 9px;
+      pointer-events: none;
+      opacity: 0.7;
+      background: var(--reg) no-repeat center / contain;
+    }
+    .card::before { top: -5px; left: -5px; }
+    .card::after  { bottom: -5px; right: -5px; }
+    .plate-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--line);
+      background: var(--well);
+      font-family: "Geist Mono", ui-monospace, monospace;
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.14em;
+      color: var(--soft);
+    }
+    .plate-head .dot {
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+    .body {
+      padding: 2rem;
+    }
+    h1 {
+      font-family: "Instrument Serif", Georgia, serif;
+      font-size: 2.25rem;
+      font-weight: 400;
+      line-height: 1;
+      letter-spacing: -0.01em;
+      margin-bottom: 0.75rem;
+    }
+    h1 em {
+      font-style: italic;
+      color: var(--accent);
+    }
+    p {
+      color: var(--muted);
+      font-size: 0.9rem;
+      line-height: 1.55;
+      margin-bottom: 1.25rem;
+    }
+    .status-box {
+      background: var(--well);
+      border: 1px solid var(--line);
+      border-radius: 0px;
+      padding: 0.75rem 0.9rem;
+      font-family: "Geist Mono", ui-monospace, monospace;
+      font-size: 11px;
+      letter-spacing: 0.04em;
+      color: var(--soft);
+      margin-bottom: 1.25rem;
+      word-break: break-all;
+    }
+    button {
+      background: var(--accent);
+      color: var(--on-accent);
+      border: 1px solid var(--accent);
+      border-radius: 0px;
+      padding: 10px 16px;
+      font-family: "Geist Mono", ui-monospace, monospace;
+      font-size: 12px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.15s ease;
+      width: 100%;
+    }
+    button:hover:not(:disabled) {
+      background: var(--accent-2);
+      border-color: var(--accent-2);
+      transform: translateY(-1px);
+    }
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="plate-head">
+      <span><span class="dot"></span>DESKTOP · BRIDGE</span>
+      <span>OFFLINE</span>
+    </div>
+    <div class="body">
+      <img class="logo-dark" src="./icon.png" width="42" height="42" alt="MindSpace" />
+      <img class="logo-light" src="./icon-light.png" width="42" height="42" alt="MindSpace" />
+      <h1>Unable to <em>connect</em>.</h1>
+      <p>The MindSpace server is not responding. Make sure the local development server or deployed application is running.</p>
+      <div class="status-box" id="targetUrl">TARGET: CHECKING...</div>
+      <button id="retryBtn" onclick="handleRetry()">Retry Connection</button>
+    </div>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const target = params.get('target') || 'http://localhost:3000';
+    document.getElementById('targetUrl').textContent = 'TARGET: ' + target;
+
+    function handleRetry() {
+      const btn = document.getElementById('retryBtn');
+      btn.textContent = 'Connecting...';
+      btn.disabled = true;
+      if (window.mindSpaceDesktop && typeof window.mindSpaceDesktop.retryConnection === 'function') {
+        window.mindSpaceDesktop.retryConnection();
+      } else {
+        window.location.href = target;
+      }
+    }
+  </script>
+</body>
+</html>

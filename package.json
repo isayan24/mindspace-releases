@@ -1,0 +1,100 @@
+{
+  "name": "@mindspace/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MindSpace - Private, manually controlled desktop application",
+  "author": "MindSpace Team <team@mindspace.app>",
+  "homepage": "https://mind.syan.space",
+  "desktopName": "MindSpace",
+  "scripts": {
+    "build": "tsup",
+    "rebuild": "electron-builder install-app-deps",
+    "dev": "tsup && electron . --ozone-platform-hint=auto",
+    "start": "electron . --ozone-platform-hint=auto",
+    "package:linux": "pnpm build && pnpm run rebuild && electron-builder --linux AppImage pacman",
+    "package:win": "node scripts/package-win.mjs",
+    "check-types": "tsc --noEmit",
+    "lint": "echo 'No lint specified for desktop'",
+    "clean": "rm -rf dist release"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.8.1",
+    "dotenv": "^16.6.1"
+  },
+  "devDependencies": {
+    "@electron/rebuild": "^3.7.1",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.13.9",
+    "electron": "^34.3.0",
+    "electron-builder": "^26.18.0",
+    "tsup": "^8.4.0",
+    "typescript": "^5.8.2"
+  },
+  "main": "dist/main.cjs",
+  "build": {
+    "appId": "com.mindspace.desktop",
+    "productName": "MindSpace",
+    "executableName": "mindspace",
+    "artifactName": "${productName}-${version}.${ext}",
+    "npmRebuild": false,
+    "afterPack": "scripts/after-pack.cjs",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "!node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}",
+      "!node_modules/*/{test,__tests__,tests,powered-test,example,examples}",
+      "!node_modules/*.d.ts",
+      "!node_modules/.bin"
+    ],
+    "asarUnpack": [
+      "**/better-sqlite3/**/*.node"
+    ],
+    "extraResources": [
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      }
+    ],
+    "linux": {
+      "target": [
+        "AppImage",
+        "pacman"
+      ],
+      "category": "Utility",
+      "maintainer": "MindSpace Team <team@mindspace.app>",
+      "icon": "build/icons",
+      "syncDesktopName": true,
+      "executableArgs": [
+        "--ozone-platform-hint=auto",
+        "--enable-features=WaylandWindowDecorations"
+      ],
+      "desktop": {
+        "entry": {
+          "StartupWMClass": "MindSpace",
+          "Terminal": "false",
+          "Type": "Application",
+          "MimeType": "x-scheme-handler/saveme-media;"
+        }
+      }
+    },
+    "pacman": {
+      "packageName": "mindspace",
+      "artifactName": "mindspace-${version}-${arch}.${ext}",
+      "depends": [
+        "gtk3",
+        "nss",
+        "alsa-lib"
+      ]
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.png"
+    }
+  }
+}
