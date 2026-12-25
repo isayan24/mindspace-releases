@@ -78,6 +78,9 @@ jobs:
       - name: Rebuild native modules for Electron
         run: pnpm run rebuild
 
+      - name: Install Linux packaging tools (bsdtar for pacman)
+        run: sudo apt-get update && sudo apt-get install -y libarchive-tools
+
       - name: Package Linux AppImage and pacman
         run: pnpm exec electron-builder --linux AppImage pacman --publish never
 
