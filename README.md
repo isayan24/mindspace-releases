@@ -1,86 +1,93 @@
-# Save Me Desktop (Electron Shell)
+# MindSpace Desktop
 
-The desktop client for Save Me, built on Electron and designed for Linux (specifically optimized for Arch Linux and Wayland compositors such as Niri and Hyprland).
+The desktop client for [MindSpace](https://mindspace.syan.space/), built with Electron for **Windows** and **Linux** (macOS coming soon).
+
+MindSpace Desktop wraps the MindSpace web application (`https://mind.syan.space`) inside a native desktop shell that adds an offline-first SQLite store, background account sync (`https://mind-api.syan.space`), local media caching, and an embedded multi-tab research browser tied to your workspaces and folders.
+
+## Download
+
+Official installers are built automatically via GitHub Actions and published on [GitHub Releases](https://github.com/isayan24/mindspace-releases/releases):
+
+- **Windows (x64):** `MindSpace-<version>.exe` (NSIS installer)
+- **Linux (x64):** `MindSpace-<version>.AppImage` or `mindspace-<version>-x64.pacman`
+- **macOS:** Coming soon
 
 ## Architecture & Security Principles
 
-This package implements the desktop shell and embedded browser engine:
-1. **Isolated Workspace**: Kept completely decoupled from `@mindspace/web` and `@mindspace/api`.
-2. **Context Isolation**: `contextIsolation: true`, `nodeIntegration: false`, and sandboxing enabled.
-3. **Local SQLite Authoritative Store (`better-sqlite3`)**:
-   - High-performance embedded SQLite database configured with Write-Ahead Logging (`WAL` mode) and foreign keys enabled.
-   - Stored in XDG-compliant path: `$XDG_DATA_HOME/saveme/data.db` (fallback: `~/.local/share/saveme/data.db`).
-   - Relational repositories for `workspaces`, `nodes`, `resources`, `objects`, `sync_outbox`, and `sync_metadata`.
-   - Client-generated canonical UUID v4 identifiers and sub-millisecond local hierarchy traversal.
-4. **Transactional Outbox Engine & Background Sync (`SyncWorker`)**:
-   - Every local mutation atomically updates the data table and enqueues an operation into `sync_outbox`.
-   - Asynchronous background sync worker pushes outbox operations to Fastify (`POST /api/v1/sync/batch`) and pulls remote deltas (`GET /api/v1/sync/pull`).
-   - Hybrid triggers: 500ms debounced local mutation trigger, online reconnection trigger, window focus trigger, and 30s heartbeat.
-   - Idempotency ledger and soft-delete tombstone tracking ensure zero duplication and reliable multi-device convergence.
-5. **Local Media Cache & Privileged Custom Protocol (`saveme-media://`)**:
-   - Image captures, screenshots, and clippings are saved directly to local disk at `$XDG_DATA_HOME/saveme/media/<user_id>/`.
-   - Registered privileged scheme `saveme-media://<objectId>` streams local binaries via Electron `net.fetch` with 0ms latency and CSP compliance.
-   - Background worker acquires presigned S3/Backblaze B2 PUT URLs and streams binary buffers directly to object storage without API memory overhead.
-6. **Multi-View Pool Manager (`DesktopBrowserManager`)**:
-   - Manages multiple concurrent native `WebContentsView` instances (`MAX_POOL_SIZE = 8`) keyed by view ID.
-   - 0ms instant tab switching between scratchpad and saved resources without reloading or losing state.
-   - Automatic LRU eviction of the oldest background view when pool capacity is reached.
-7. **Controlled IPC Bridge (`window.mindSpaceDesktop`)**:
-   - `browser.*`: Native embedded browser controls (attach, detach, navigate, resize, events).
-   - `db.*`: Direct CRUD for workspaces, nodes, resources, and outbox inspect.
-   - `sync.*`: Live sync status, manual trigger, online mode toggle, and sync event listeners.
-   - `media.*`: Local image persistence, object URL generation, and cache clearing.
-8. **Memory Hibernation**:
-   - `desktop:browser-inactivate-view`: Detaches and destroys specific background views on demand to free RAM.
-9. **Untrusted External Navigation**:
-   - Navigation restricted strictly to HTTP/HTTPS protocols; external schemes (`mailto:`, `tel:`) open in system handlers.
-   - Popups (`target="_blank"`, `window.open`) are captured and routed into Save Me workspace tabs via auto-branching IPC events.
-10. **System Browser Authentication**:
-    - Google OAuth uses an ephemeral local loopback server (`127.0.0.1:4002`) to authenticate in the system browser without webview blocking.
-11. **HTML5 Fullscreen Synchronization**:
-    - Handles `enter-html-full-screen` and `leave-html-full-screen` on Wayland/Niri compositors, maximizing content to the monitor without coordinate glitches.
+This repository contains the standalone Electron shell and embedded browser engine:
 
-## Requirements
+1. **Context Isolation**: `contextIsolation: true`, `nodeIntegration: false`, and sandboxing enabled.
+2. **Local SQLite Authoritative Store (`better-sqlite3`)**:
+   - Embedded SQLite database configured with Write-Ahead Logging (`WAL` mode) and foreign keys enabled.
+   - Relational repositories for `workspaces`, `nodes`, `resources`, `objects`, `annotations`, `workspace_scratchpads`, `sync_outbox`, and `sync_metadata`.
+   - Client-generated canonical UUID v4 identifiers for fast local hierarchy traversal.
+3. **Transactional Outbox Engine & Background Sync (`SyncWorker`)**:
+   - Local mutations atomically update the database and enqueue an operation into `sync_outbox`.
+   - Background sync pushes outbox operations to the MindSpace API (`POST /api/v1/sync/batch`) and pulls remote deltas (`GET /api/v1/sync/pull`) when online.
+   - Idempotency ledger and soft-delete tombstone tracking ensure reliable multi-device convergence.
+4. **Local Media Cache & Custom Protocol (`saveme-media://`)**:
+   - Captured images and clippings are stored locally and streamed via the privileged `saveme-media://<objectId>` scheme with CSP compliance.
+5. **Multi-View Browser Pool (`DesktopBrowserManager`)**:
+   - Manages concurrent native `WebContentsView` instances (`MAX_POOL_SIZE = 8`) for instant tab switching without losing state, with LRU eviction for inactive views.
+6. **Controlled IPC Bridge (`window.mindSpaceDesktop`)**:
+   - Exposes scoped controls for `browser.*`, `db.*`, `sync.*`, and `media.*`.
+7. **Untrusted External Navigation**:
+   - Restricts in-app navigation to HTTP/HTTPS; other schemes (`mailto:`, `tel:`) open in the system handler.
+   - Popups (`target="_blank"`, `window.open`) route into MindSpace workspace tabs.
+8. **System Browser Authentication**:
+   - Google OAuth uses an ephemeral local loopback server (`127.0.0.1:4002`) so authentication runs in the user's system browser.
+9. **Wayland & Fullscreen Support**:
+   - Runs with `--ozone-platform-hint=auto` and `--enable-features=WaylandWindowDecorations` on Linux (including Wayland compositors such as Niri and Hyprland).
 
-- **OS**: Arch Linux (X11 or Wayland / Niri)
-- **Node.js**: >= 20.0.0
+## Building from Source
+
+### Requirements
+
+- **Node.js**: >= 22
 - **pnpm**: 10.x
+- **OS**: Windows (x64) or Linux (x64). On Linux, `libarchive-tools` (`bsdtar`) is required to package `.pacman`.
 
-## Development
+### Local development
 
-Make sure the web app and API are running (from the monorepo root):
-```bash
-# In one terminal:
-pnpm dev
+```sh
+pnpm install
+pnpm run check-types
+pnpm run build
+pnpm run rebuild
+pnpm start
 ```
-
-Then in a second terminal, launch the desktop client:
-```bash
-# From monorepo root:
-pnpm --filter @mindspace/desktop dev
-
-# Or directly from apps/desktop:
-pnpm dev
-```
-
-### Wayland & Niri Compatibility
-
-On Arch Linux with Niri, Electron is launched with:
-```bash
-electron . --ozone-platform-hint=auto
-```
-This enables native Wayland window management, crisp fractional scaling, and standard Niri tiling and column borders without Xwayland blurring.
 
 ### Configuration / Environment Variables
 
-The desktop app reads the following environment variables (with sensible local defaults):
-- `MINDSPACE_APP_URL`: The frontend URL to load (defaults to `http://localhost:3000`).
-- `MINDSPACE_API_URL`: The backend Fastify API URL (defaults to `http://localhost:4000`).
+When running in development (unpackaged), the app reads optional environment variables:
 
-## Building
+- `MINDSPACE_APP_URL`: Frontend URL to load (defaults to `http://localhost:3000`; packaged builds default to `https://mind.syan.space`).
+- `MINDSPACE_API_URL`: Backend API URL (defaults to `http://localhost:4000`; packaged builds default to `https://mind-api.syan.space`).
 
-To compile the TypeScript main and preload processes:
-```bash
-pnpm --filter @mindspace/desktop build
+### Packaging
+
+```sh
+# Linux (AppImage + pacman)
+pnpm run package:linux
+
+# Windows (NSIS installer, run on Windows)
+pnpm run build && pnpm run rebuild && pnpm exec electron-builder --win nsis --publish never
 ```
-The output files will be written to `apps/desktop/dist/`.
+
+Official releases are built automatically on GitHub-hosted `windows-latest` and `ubuntu-latest` runners via [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) whenever a `v*` tag is pushed.
+
+## Code Signing Policy
+
+Free code signing is intended to be provided by [SignPath.io](https://about.signpath.io/), with a certificate by [SignPath Foundation](https://signpath.org/) (application pending / in preparation; current builds may show an *Unknown publisher* prompt on Windows until signing is enabled).
+
+- **Committers and reviewers:** [Sayan (@isayan24)](https://github.com/isayan24)
+- **Approvers:** [Sayan (@isayan24)](https://github.com/isayan24)
+
+### Privacy & Build Integrity
+
+- Release binaries are compiled directly from this public repository on GitHub-hosted CI runners with no local prebuilt native binaries committed.
+- MindSpace Desktop connects to `https://mind.syan.space` and `https://mind-api.syan.space` solely for account authentication, workspace syncing, and user-initiated browsing. It does not transfer personal information to unrelated third parties, collect advertising telemetry, or include malicious software.
+
+## License
+
+Released under the [MIT License](LICENSE).
