@@ -52,28 +52,29 @@ export class NodesRepository {
       ORDER BY n.sort_order ASC, n.created_at ASC
     `);
 
-    // Recursive CTE to query ancestors from leaf to root
+    // Cycle-safe recursive CTE to query ancestors from leaf to root
     this.ancestorsStmt = this.db.prepare(`
-      WITH RECURSIVE node_ancestors AS (
-        SELECT id, parent_node_id, name, 1 as depth
+      WITH RECURSIVE node_ancestors(id, parent_node_id, name, depth, path) AS (
+        SELECT id, parent_node_id, name, 1, ',' || id || ','
         FROM nodes
         WHERE id = (SELECT parent_node_id FROM nodes WHERE id = ?) AND deleted_at IS NULL
         
-        UNION ALL
+        UNION
         
-        SELECT n.id, n.parent_node_id, n.name, na.depth + 1
+        SELECT n.id, n.parent_node_id, n.name, na.depth + 1, na.path || n.id || ','
         FROM nodes n
         JOIN node_ancestors na ON n.id = na.parent_node_id
         WHERE n.deleted_at IS NULL
+          AND instr(na.path, ',' || n.id || ',') = 0
       )
       SELECT id, name FROM node_ancestors ORDER BY depth DESC;
     `);
 
-    // Recursive CTE to detect cycle: checks if destinationParentId is a descendant of targetNodeId
+    // Cycle-safe recursive CTE: checks if destinationParentId is a descendant of targetNodeId
     this.checkCycleStmt = this.db.prepare(`
-      WITH RECURSIVE descendants AS (
+      WITH RECURSIVE descendants(id) AS (
         SELECT id FROM nodes WHERE parent_node_id = ? AND deleted_at IS NULL
-        UNION ALL
+        UNION
         SELECT n.id FROM nodes n
         JOIN descendants d ON n.parent_node_id = d.id
         WHERE n.deleted_at IS NULL
@@ -310,15 +311,15 @@ export class NodesRepository {
       this.moveStmt.run(parentNodeId, targetWorkspaceId, now, id);
 
       if (isCrossWorkspace) {
-        // Use subquery instead of IN (?,?,...) to avoid SQLite bind-parameter limits on large subtrees
+        // Use cycle-safe UNION subquery (no depth truncation, no IN (?,?,...) parameter limit)
         this.db
           .prepare(`
-            WITH RECURSIVE subtree(id, depth) AS (
-              SELECT id, 0 FROM nodes WHERE id = ? AND user_id = ? AND deleted_at IS NULL
-              UNION ALL
-              SELECT n.id, s.depth + 1 FROM nodes n
+            WITH RECURSIVE subtree(id) AS (
+              SELECT id FROM nodes WHERE id = ? AND user_id = ? AND deleted_at IS NULL
+              UNION
+              SELECT n.id FROM nodes n
               JOIN subtree s ON n.parent_node_id = s.id
-              WHERE n.user_id = ? AND n.deleted_at IS NULL AND s.depth < 64
+              WHERE n.user_id = ? AND n.deleted_at IS NULL
             )
             UPDATE nodes SET workspace_id = ?, updated_at = ?
             WHERE user_id = ? AND deleted_at IS NULL AND id IN (SELECT id FROM subtree WHERE id != ?)
@@ -327,12 +328,12 @@ export class NodesRepository {
 
         this.db
           .prepare(`
-            WITH RECURSIVE subtree(id, depth) AS (
-              SELECT id, 0 FROM nodes WHERE id = ? AND user_id = ? AND deleted_at IS NULL
-              UNION ALL
-              SELECT n.id, s.depth + 1 FROM nodes n
+            WITH RECURSIVE subtree(id) AS (
+              SELECT id FROM nodes WHERE id = ? AND user_id = ? AND deleted_at IS NULL
+              UNION
+              SELECT n.id FROM nodes n
               JOIN subtree s ON n.parent_node_id = s.id
-              WHERE n.user_id = ? AND n.deleted_at IS NULL AND s.depth < 64
+              WHERE n.user_id = ? AND n.deleted_at IS NULL
             )
             UPDATE resources SET workspace_id = ?, updated_at = ?
             WHERE user_id = ? AND deleted_at IS NULL AND parent_node_id IN (SELECT id FROM subtree)
@@ -391,12 +392,12 @@ export class NodesRepository {
       const info = this.softDeleteStmt.run(now, now, id);
       this.db
         .prepare(`
-          WITH RECURSIVE subtree(id, depth) AS (
-            SELECT id, 0 FROM nodes WHERE id = ? AND user_id = ?
-            UNION ALL
-            SELECT n.id, s.depth + 1 FROM nodes n
+          WITH RECURSIVE subtree(id) AS (
+            SELECT id FROM nodes WHERE id = ? AND user_id = ?
+            UNION
+            SELECT n.id FROM nodes n
             JOIN subtree s ON n.parent_node_id = s.id
-            WHERE n.user_id = ? AND s.depth < 64
+            WHERE n.user_id = ?
           )
           UPDATE nodes SET deleted_at = ?, updated_at = ?
           WHERE user_id = ? AND deleted_at IS NULL AND id IN (SELECT id FROM subtree)
@@ -404,12 +405,12 @@ export class NodesRepository {
         .run(id, existing.user_id, existing.user_id, now, now, existing.user_id);
       this.db
         .prepare(`
-          WITH RECURSIVE subtree(id, depth) AS (
-            SELECT id, 0 FROM nodes WHERE id = ? AND user_id = ?
-            UNION ALL
-            SELECT n.id, s.depth + 1 FROM nodes n
+          WITH RECURSIVE subtree(id) AS (
+            SELECT id FROM nodes WHERE id = ? AND user_id = ?
+            UNION
+            SELECT n.id FROM nodes n
             JOIN subtree s ON n.parent_node_id = s.id
-            WHERE n.user_id = ? AND s.depth < 64
+            WHERE n.user_id = ?
           )
           UPDATE resources SET deleted_at = ?, updated_at = ?
           WHERE user_id = ? AND deleted_at IS NULL AND parent_node_id IN (SELECT id FROM subtree)

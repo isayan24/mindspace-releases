@@ -270,10 +270,15 @@ export function runMigrations(db: Database.Database): void {
 
   if (currentVersion < 6) {
     db.transaction(() => {
-      db.exec(`
-        CREATE INDEX IF NOT EXISTS idx_sync_outbox_entity ON sync_outbox(entity_type, entity_id);
-        CREATE INDEX IF NOT EXISTS idx_sync_outbox_pending_deletes ON sync_outbox(entity_type, entity_id) WHERE operation = 'DELETE' AND status IN ('PENDING', 'FAILED');
-      `);
+      const hasOutboxTable = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_outbox'")
+        .get();
+      if (hasOutboxTable) {
+        db.exec(`
+          CREATE INDEX IF NOT EXISTS idx_sync_outbox_entity ON sync_outbox(entity_type, entity_id);
+          CREATE INDEX IF NOT EXISTS idx_sync_outbox_pending_deletes ON sync_outbox(entity_type, entity_id) WHERE operation = 'DELETE' AND status IN ('PENDING', 'FAILED');
+        `);
+      }
 
       const updateVersionStmt = db.prepare(`
         INSERT INTO sync_metadata (key, value, updated_at)

@@ -656,7 +656,10 @@ export class DatabaseManager extends EventEmitter {
           (payload.annotations?.upserted?.length || 0) > 0;
 
         // Guard against stale remote upserts resurrecting rows with pending/failed local DELETEs
+        // or descendants whose ancestor workspace/node is pending deletion or locally soft-deleted.
         const pendingDeletes = new Set<string>();
+        const deletedWorkspaceIds = new Set<string>();
+        const deletedNodeIds = new Set<string>();
         if (hasEntityUpserts) {
           const deleteRows = this.db!.prepare(
             `SELECT entity_type, entity_id FROM sync_outbox
@@ -664,8 +667,29 @@ export class DatabaseManager extends EventEmitter {
           ).all() as Array<{ entity_type: string; entity_id: string }>;
           for (const row of deleteRows) {
             pendingDeletes.add(`${row.entity_type}:${row.entity_id}`);
+            if (row.entity_type === 'workspace') deletedWorkspaceIds.add(row.entity_id);
+            if (row.entity_type === 'node') deletedNodeIds.add(row.entity_id);
+          }
+
+          const localDeletedWs = this.db!.prepare(
+            `SELECT id FROM workspaces WHERE deleted_at IS NOT NULL`
+          ).all() as Array<{ id: string }>;
+          for (const row of localDeletedWs) {
+            deletedWorkspaceIds.add(row.id);
+          }
+
+          const localDeletedNodes = this.db!.prepare(
+            `SELECT id FROM nodes WHERE deleted_at IS NOT NULL`
+          ).all() as Array<{ id: string }>;
+          for (const row of localDeletedNodes) {
+            deletedNodeIds.add(row.id);
           }
         }
+
+        const incomingNodeDeletedIds = new Set(payload.nodes?.deletedIds || []);
+        const incomingWsDeletedIds = new Set(payload.workspaces?.deletedIds || []);
+        for (const id of incomingWsDeletedIds) deletedWorkspaceIds.add(id);
+        for (const id of incomingNodeDeletedIds) deletedNodeIds.add(id);
 
         // Workspaces deletions
         for (const id of payload.workspaces?.deletedIds || []) {
@@ -675,6 +699,7 @@ export class DatabaseManager extends EventEmitter {
         // Workspaces upserts
         for (const ws of payload.workspaces?.upserted || []) {
           if (pendingDeletes.has(`workspace:${ws.id}`)) continue;
+          deletedWorkspaceIds.delete(ws.id);
           const createdAt = parseTimestamp(ws.createdAt, now);
           const updatedAt = parseTimestamp(ws.updatedAt, now);
           const slug = ws.slug || ws.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
@@ -690,6 +715,9 @@ export class DatabaseManager extends EventEmitter {
         // Nodes upserts
         for (const node of payload.nodes?.upserted || []) {
           if (pendingDeletes.has(`node:${node.id}`)) continue;
+          if (node.workspaceId && deletedWorkspaceIds.has(node.workspaceId)) continue;
+          if (node.parentNodeId && deletedNodeIds.has(node.parentNodeId)) continue;
+          deletedNodeIds.delete(node.id);
           const createdAt = parseTimestamp(node.createdAt, now);
           const updatedAt = parseTimestamp(node.updatedAt, now);
           const sortOrder = parseSortOrder(node.sortOrder, 0);
@@ -718,6 +746,8 @@ export class DatabaseManager extends EventEmitter {
         // Resources upserts
         for (const res of payload.resources?.upserted || []) {
           if (pendingDeletes.has(`resource:${res.id}`)) continue;
+          if (res.workspaceId && deletedWorkspaceIds.has(res.workspaceId)) continue;
+          if (res.parentNodeId && deletedNodeIds.has(res.parentNodeId)) continue;
           const createdAt = parseTimestamp(res.createdAt, now);
           const updatedAt = parseTimestamp(res.updatedAt, now);
           const sortOrder = parseSortOrder(res.sortOrder, 0);

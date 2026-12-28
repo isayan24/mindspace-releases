@@ -715,7 +715,8 @@ app.whenReady().then(async () => {
       const response = await mediaManager.handleProtocolRequest(
         idOrObjectId,
         TARGET_API_URL,
-        getSessionCookieHeader
+        getSessionCookieHeader,
+        { method: request.method },
       );
 
       if (request.method === 'HEAD') {

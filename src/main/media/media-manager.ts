@@ -5,6 +5,12 @@ import { pathToFileURL } from 'node:url';
 import { net, shell } from 'electron';
 import { getMindSpaceBaseDir, type DatabaseManager } from '../db/database';
 import type { SqliteResource } from '../db/types';
+import {
+  isContainedRealPath,
+  isContainedWritablePath,
+  isSafeMediaId,
+  shouldSkipHtmlCache,
+} from './path-containment';
 
 export function getMediaBaseDir(): string {
   const customMediaPath = process.env.MINDSPACE_MEDIA_PATH || process.env.SAVE_ME_MEDIA_PATH;
@@ -68,13 +74,13 @@ function isSafeOriginMatch(targetUrl: string, apiUrl: string): boolean {
 }
 
 function findMediaFileByStem(dir: string, targetId: string): string | null {
-  if (!targetId || !/^[a-zA-Z0-9._-]+$/.test(targetId) || !fs.existsSync(dir)) {
+  if (!isSafeMediaId(targetId) || !fs.existsSync(dir)) {
     return null;
   }
   const resolvedDir = path.resolve(dir);
   for (const ext of KNOWN_MEDIA_EXTENSIONS) {
     const candidate = path.resolve(resolvedDir, `${targetId}.${ext}`);
-    if (candidate.startsWith(`${resolvedDir}${path.sep}`) && fs.existsSync(candidate)) {
+    if (isContainedRealPath(resolvedDir, candidate)) {
       return candidate;
     }
   }
@@ -316,15 +322,11 @@ export class MediaManager {
       return { success: false, error: 'Access denied for this media object.' };
     }
 
-    const userDir = path.resolve(this.getUserMediaDir(activeUserId, false));
-    const resolvedPath = path.resolve(object.local_path);
-    if (!resolvedPath.startsWith(`${userDir}${path.sep}`)) {
-      return { success: false, error: 'Media path is outside the active user directory.' };
+    const userDir = this.getUserMediaDir(activeUserId, false);
+    if (!isContainedRealPath(userDir, object.local_path)) {
+      return { success: false, error: 'Media path is outside the active user directory or missing.' };
     }
-
-    if (!fs.existsSync(resolvedPath)) {
-      return { success: false, error: 'Local file does not exist.' };
-    }
+    const resolvedPath = fs.realpathSync(object.local_path);
 
     try {
       const errorStr = await shell.openPath(resolvedPath);
@@ -340,20 +342,24 @@ export class MediaManager {
   public async handleProtocolRequest(
     idOrObjectId: string,
     apiUrl?: string,
-    getCookieHeader?: () => Promise<string>
+    getCookieHeader?: () => Promise<string>,
+    options?: { method?: string },
   ): Promise<Response> {
+    const isHeadRequest = options?.method?.toUpperCase() === 'HEAD';
     const normalizedApiUrl = apiUrl ? apiUrl.replace(/\/+$/, '') : undefined;
     const activeUserId = this.dbManager.getActiveUserId();
+    const activeUserDir = activeUserId ? this.getUserMediaDir(activeUserId, false) : null;
     const object = this.dbManager.objects.get(idOrObjectId);
 
-    // Case 1: Local file specified in object record exists on disk (scoped to active user)
+    // Case 1: Local file specified in object record exists strictly inside active user's media dir
     if (
       object?.local_path &&
-      (!activeUserId || object.user_id === activeUserId) &&
-      fs.existsSync(object.local_path)
+      activeUserDir &&
+      object.user_id === activeUserId &&
+      isContainedRealPath(activeUserDir, object.local_path)
     ) {
       try {
-        const res = await net.fetch(pathToFileURL(path.resolve(object.local_path)).href);
+        const res = await net.fetch(pathToFileURL(fs.realpathSync(object.local_path)).href);
         return applySafeMediaHeaders(res, object.local_path);
       } catch (err) {
         console.warn(`[MediaManager] Error fetching local media ${object.id}:`, err);
@@ -361,7 +367,7 @@ export class MediaManager {
     }
 
     // Case 2: Probe known extensions directly in the active user's media directory (avoids O(N) readdirSync)
-    const searchDirs = activeUserId ? [this.getUserMediaDir(activeUserId, false)] : [];
+    const searchDirs = activeUserDir ? [activeUserDir] : [];
 
     for (const dir of searchDirs) {
       try {
@@ -370,7 +376,7 @@ export class MediaManager {
           if (object && !object.local_path) {
             this.dbManager.objects.updateStatus(object.id, object.upload_status, { localPath: foundPath });
           }
-          const res = await net.fetch(pathToFileURL(path.resolve(foundPath)).href);
+          const res = await net.fetch(pathToFileURL(fs.realpathSync(foundPath)).href);
           return applySafeMediaHeaders(res, foundPath);
         }
       } catch {
@@ -380,30 +386,44 @@ export class MediaManager {
 
     // Case 3: Remote lazy caching (if online)
     if (normalizedApiUrl) {
-      const resource = this.dbManager.resources.findByObjectOrId(idOrObjectId);
+      const rawResource = this.dbManager.resources.findByObjectOrId(idOrObjectId);
+      const resource =
+        rawResource && (!activeUserId || rawResource.user_id === activeUserId) ? rawResource : null;
 
       // Check if resource already has a matching object on disk under resource.object_id
       if (resource?.object_id && resource.object_id !== idOrObjectId) {
         const linkedObj = this.dbManager.objects.get(resource.object_id);
         if (
           linkedObj?.local_path &&
-          (!activeUserId || linkedObj.user_id === activeUserId) &&
-          fs.existsSync(linkedObj.local_path)
+          activeUserDir &&
+          linkedObj.user_id === activeUserId &&
+          isContainedRealPath(activeUserDir, linkedObj.local_path)
         ) {
-          const res = await net.fetch(pathToFileURL(path.resolve(linkedObj.local_path)).href);
+          const res = await net.fetch(pathToFileURL(fs.realpathSync(linkedObj.local_path)).href);
           return applySafeMediaHeaders(res, linkedObj.local_path);
         }
         for (const dir of searchDirs) {
           try {
             const foundPath = findMediaFileByStem(dir, resource.object_id);
             if (foundPath) {
-              const res = await net.fetch(pathToFileURL(path.resolve(foundPath)).href);
+              const res = await net.fetch(pathToFileURL(fs.realpathSync(foundPath)).href);
               return applySafeMediaHeaders(res, foundPath);
             }
           } catch {
             // Ignore search error
           }
         }
+      }
+
+      // Avoid downloading and caching full remote binaries on HEAD probes
+      if (isHeadRequest) {
+        return new Response(null, {
+          status: 404,
+          headers: {
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "sandbox; default-src 'none'",
+          },
+        });
       }
 
       // Determine the valid remote URL to fetch (only allow direct external URLs for media resource types)
@@ -449,24 +469,40 @@ export class MediaManager {
           });
 
           if (res.ok) {
-            const effectiveUserId =
-              resource?.user_id || activeUserId || object?.user_id || 'default';
-            const userDir = this.getUserMediaDir(effectiveUserId);
             const contentType =
               res.headers.get('content-type') ||
               resource?.mime_type ||
               object?.mime_type ||
               'image/png';
+            if (shouldSkipHtmlCache(contentType, resource?.type)) {
+              res.body?.cancel().catch(() => {});
+              return new Response('Unexpected HTML response for media resource', {
+                status: 502,
+                headers: {
+                  'X-Content-Type-Options': 'nosniff',
+                  'Content-Security-Policy': "sandbox; default-src 'none'",
+                },
+              });
+            }
+
+            const effectiveUserId =
+              activeUserId || resource?.user_id || object?.user_id || 'default';
+            const userDir = this.getUserMediaDir(effectiveUserId);
             const ext = getExtensionFromMime(
               contentType,
               resource?.title || object?.original_filename
             );
             const rawTargetId = resource?.object_id || object?.id || idOrObjectId;
-            if (!/^[a-zA-Z0-9._-]+$/.test(rawTargetId)) {
+            if (!isSafeMediaId(rawTargetId)) {
+              res.body?.cancel().catch(() => {});
               return new Response('Invalid media identifier', { status: 400 });
             }
             const targetId = rawTargetId;
             const cachePath = path.join(userDir, `${targetId}.${ext}`);
+            if (!isContainedWritablePath(userDir, cachePath)) {
+              res.body?.cancel().catch(() => {});
+              return new Response('Invalid media cache path', { status: 403 });
+            }
 
             const arrayBuffer = await res.arrayBuffer();
             const buffer = Buffer.from(arrayBuffer);
