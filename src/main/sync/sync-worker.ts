@@ -559,6 +559,12 @@ export class SyncWorker {
       if (!this.ensureActiveSession(signal, startingUserId)) return;
       if (!obj.local_path || !fs.existsSync(obj.local_path)) {
         console.warn(`[SyncWorker] Local file missing for object ${obj.id}: ${obj.local_path}`);
+        this.mediaRetryState.set(obj.id, {
+          attempts: 99,
+          nextRetryAt: Number.MAX_SAFE_INTEGER,
+          permanent: true,
+        });
+        this.dbManager.objects.updateStatus(obj.id, 'FAILED');
         continue;
       }
 
@@ -729,27 +735,36 @@ export class SyncWorker {
     const cookie = await this.getCookieHeader();
     if (!cookie || !this.ensureActiveSession(signal, startingUserId)) return;
 
-    const lastCursor = this.dbManager.getMetadata('last_sync_cursor') || '';
-    const pullUrl = `${this.apiUrl}/api/v1/sync/pull?cursor=${encodeURIComponent(lastCursor)}`;
+    const MAX_PULL_PAGES = 20;
+    for (let page = 0; page < MAX_PULL_PAGES; page++) {
+      if (!this.ensureActiveSession(signal, startingUserId)) return;
+      const lastCursor = this.dbManager.getMetadata('last_sync_cursor') || '';
+      const pullUrl = `${this.apiUrl}/api/v1/sync/pull?cursor=${encodeURIComponent(lastCursor)}`;
 
-    const res = await fetch(pullUrl, {
-      method: 'GET',
-      headers: {
-        Cookie: cookie,
-      },
-      signal,
-    });
+      const res = await fetch(pullUrl, {
+        method: 'GET',
+        headers: {
+          Cookie: cookie,
+        },
+        signal,
+      });
 
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`Sync pull failed (${res.status}): ${errText}`);
-    }
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Sync pull failed (${res.status}): ${errText}`);
+      }
 
-    const body = (await res.json()) as { data?: any };
-    if (body?.data && this.ensureActiveSession(signal, startingUserId)) {
+      const body = (await res.json()) as { data?: any };
+      if (!body?.data || !this.ensureActiveSession(signal, startingUserId)) return;
+
       const { appliedCount } = this.dbManager.applyRemoteDeltas(body.data);
       if (appliedCount > 0) {
-        console.log(`[SyncWorker] Applied ${appliedCount} remote deltas from cloud.`);
+        console.log(`[SyncWorker] Page ${page + 1}: applied ${appliedCount} remote deltas from cloud.`);
+      }
+
+      const nextCursor = typeof body.data.nextCursor === 'string' ? body.data.nextCursor : '';
+      if (!body.data.hasMore || !nextCursor || nextCursor === lastCursor) {
+        return;
       }
     }
   }

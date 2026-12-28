@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export function runMigrations(db: Database.Database): void {
   // Ensure metadata table exists first
@@ -122,6 +122,8 @@ export function runMigrations(db: Database.Database): void {
           status TEXT NOT NULL DEFAULT 'PENDING'
         );
         CREATE INDEX IF NOT EXISTS idx_sync_outbox_queue ON sync_outbox(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_sync_outbox_entity ON sync_outbox(entity_type, entity_id);
+        CREATE INDEX IF NOT EXISTS idx_sync_outbox_pending_deletes ON sync_outbox(entity_type, entity_id) WHERE operation = 'DELETE' AND status IN ('PENDING', 'FAILED');
       `);
 
       // 6. Annotations (Web Page Highlights)
@@ -259,6 +261,22 @@ export function runMigrations(db: Database.Database): void {
 
       const updateVersionStmt = db.prepare(`
         INSERT INTO sync_metadata (key, value, updated_at) 
+        VALUES ('schema_version', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `);
+      updateVersionStmt.run('5', Date.now());
+    })();
+  }
+
+  if (currentVersion < 6) {
+    db.transaction(() => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_sync_outbox_entity ON sync_outbox(entity_type, entity_id);
+        CREATE INDEX IF NOT EXISTS idx_sync_outbox_pending_deletes ON sync_outbox(entity_type, entity_id) WHERE operation = 'DELETE' AND status IN ('PENDING', 'FAILED');
+      `);
+
+      const updateVersionStmt = db.prepare(`
+        INSERT INTO sync_metadata (key, value, updated_at)
         VALUES ('schema_version', ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
       `);

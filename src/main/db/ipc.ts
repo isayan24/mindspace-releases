@@ -359,6 +359,7 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
 
   // Active User session helpers
   ipc.handle('desktop:db:set-active-user', async (_event, userId: unknown) => {
+    if (!dbManager.isOpen()) return false;
     if (typeof userId === 'string' && userId) {
       dbManager.setActiveUserId(userId);
       return true;
@@ -414,12 +415,43 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
   });
 
   // Batch Operations
+  const isStringArray = (val: unknown): val is string[] =>
+    Array.isArray(val) && val.every((item) => typeof item === 'string' && item.trim().length > 0);
+
   ipc.handle('desktop:db:batch:move', async (_event, data: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (!data || typeof data !== 'object') {
       throw new Error('Invalid batch move payload');
     }
-    return dbManager.batchMove(data as any);
+    const payload = data as {
+      resourceIds?: unknown;
+      folderIds?: unknown;
+      target?: { workspaceId?: unknown; parentNodeId?: unknown };
+    };
+    const resourceIds = payload.resourceIds === undefined ? [] : payload.resourceIds;
+    const folderIds = payload.folderIds === undefined ? [] : payload.folderIds;
+    if (!isStringArray(resourceIds) || !isStringArray(folderIds)) {
+      throw new Error('Invalid batch move IDs');
+    }
+    const workspaceId = payload.target?.workspaceId;
+    const parentNodeId = payload.target?.parentNodeId ?? null;
+    if (workspaceId !== null && (typeof workspaceId !== 'string' || workspaceId.trim().length === 0)) {
+      throw new Error('Invalid target workspaceId');
+    }
+    if (parentNodeId !== null && (typeof parentNodeId !== 'string' || parentNodeId.trim().length === 0)) {
+      throw new Error('Invalid target parentNodeId');
+    }
+    if (workspaceId === null && parentNodeId !== null) {
+      throw new Error('Cannot move items into a folder when workspaceId is null');
+    }
+    if (workspaceId === null && folderIds.length > 0) {
+      throw new Error('Folders cannot be moved to Unorganized');
+    }
+    return dbManager.batchMove({
+      resourceIds,
+      folderIds,
+      target: { workspaceId, parentNodeId },
+    });
   });
 
   ipc.handle('desktop:db:batch:delete', async (_event, data: unknown) => {
@@ -427,7 +459,13 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     if (!data || typeof data !== 'object') {
       throw new Error('Invalid batch delete payload');
     }
-    return dbManager.batchDelete(data as any);
+    const payload = data as { resourceIds?: unknown; folderIds?: unknown };
+    const resourceIds = payload.resourceIds === undefined ? [] : payload.resourceIds;
+    const folderIds = payload.folderIds === undefined ? [] : payload.folderIds;
+    if (!isStringArray(resourceIds) || !isStringArray(folderIds)) {
+      throw new Error('Invalid batch delete IDs');
+    }
+    return dbManager.batchDelete({ resourceIds, folderIds });
   });
 
   // Scratchpads

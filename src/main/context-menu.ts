@@ -34,6 +34,7 @@ export class DesktopContextMenu {
   private menuWindow: BrowserWindow | null = null;
   private currentOnSelect: ((itemId: string) => void) | null = null;
   private isShowing = false;
+  private parentDismissCleanup: (() => void) | null = null;
 
   constructor() {
     this.registerIpcHandlers();
@@ -122,10 +123,18 @@ export class DesktopContextMenu {
 
     if (!this.menuWindow) return;
 
+    this.parentDismissCleanup?.();
+    this.parentDismissCleanup = null;
     if (parentWindow && !parentWindow.isDestroyed()) {
       const onParentDismiss = () => this.hide();
       parentWindow.once('move', onParentDismiss);
       parentWindow.once('minimize', onParentDismiss);
+      this.parentDismissCleanup = () => {
+        if (!parentWindow.isDestroyed()) {
+          parentWindow.off('move', onParentDismiss);
+          parentWindow.off('minimize', onParentDismiss);
+        }
+      };
     }
 
     // Calculate dimensions
@@ -177,6 +186,8 @@ export class DesktopContextMenu {
   public hide() {
     this.isShowing = false;
     this.currentOnSelect = null;
+    this.parentDismissCleanup?.();
+    this.parentDismissCleanup = null;
     if (this.menuWindow && !this.menuWindow.isDestroyed()) {
       this.menuWindow.hide();
     }

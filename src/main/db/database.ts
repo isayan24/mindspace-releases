@@ -71,13 +71,25 @@ export function getMindSpaceBaseDir(): string {
   return baseDir;
 }
 
+function resolveContainedUserDir(rootDir: string, userId: string): string {
+  if (!userId || !/^[a-zA-Z0-9_-]+$/.test(userId)) {
+    throw new Error('Invalid userId for database path');
+  }
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(resolvedRoot, userId);
+  if (!resolvedTarget.startsWith(`${resolvedRoot}${path.sep}`)) {
+    throw new Error('User database path escapes root directory');
+  }
+  return resolvedTarget;
+}
+
 export function getUserDatabasePath(userId: string): string {
   const customDbPath = process.env.MINDSPACE_DB_PATH || process.env.SAVE_ME_DB_PATH;
   if (customDbPath) {
     return customDbPath;
   }
   const baseDir = getMindSpaceBaseDir();
-  const userDir = path.join(baseDir, 'users', userId);
+  const userDir = resolveContainedUserDir(path.join(baseDir, 'users'), userId);
   if (!fs.existsSync(userDir)) {
     fs.mkdirSync(userDir, { recursive: true });
   }
@@ -229,7 +241,7 @@ export class DatabaseManager extends EventEmitter {
       this.closeUser();
     }
     const baseDir = getMindSpaceBaseDir();
-    const userDir = path.join(baseDir, 'users', userId);
+    const userDir = resolveContainedUserDir(path.join(baseDir, 'users'), userId);
     let deletedDb = false;
     if (fs.existsSync(userDir)) {
       try {
@@ -587,21 +599,21 @@ export class DatabaseManager extends EventEmitter {
     const upsertWsStmt = this.db.prepare(`
       INSERT INTO workspaces (id, user_id, name, slug, icon, color, created_at, updated_at, deleted_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
-      ON CONFLICT(id) DO UPDATE SET name = excluded.name, slug = excluded.slug, icon = excluded.icon, color = excluded.color, updated_at = excluded.updated_at
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name, slug = excluded.slug, icon = excluded.icon, color = excluded.color, updated_at = excluded.updated_at, deleted_at = NULL
     `);
 
     const softDeleteNodeStmt = this.db.prepare('UPDATE nodes SET deleted_at = ?, updated_at = ? WHERE id = ?');
     const upsertNodeStmt = this.db.prepare(`
       INSERT INTO nodes (id, user_id, workspace_id, parent_node_id, name, icon, color, node_type, source_group_key, sort_order, created_at, updated_at, deleted_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-      ON CONFLICT(id) DO UPDATE SET workspace_id = excluded.workspace_id, parent_node_id = excluded.parent_node_id, name = excluded.name, icon = excluded.icon, color = excluded.color, node_type = excluded.node_type, source_group_key = excluded.source_group_key, sort_order = excluded.sort_order, updated_at = excluded.updated_at
+      ON CONFLICT(id) DO UPDATE SET workspace_id = excluded.workspace_id, parent_node_id = excluded.parent_node_id, name = excluded.name, icon = excluded.icon, color = excluded.color, node_type = excluded.node_type, source_group_key = excluded.source_group_key, sort_order = excluded.sort_order, updated_at = excluded.updated_at, deleted_at = NULL
     `);
 
     const softDeleteResStmt = this.db.prepare('UPDATE resources SET deleted_at = ?, updated_at = ? WHERE id = ?');
     const upsertResStmt = this.db.prepare(`
       INSERT INTO resources (id, user_id, workspace_id, parent_node_id, type, title, description, url, text_content, object_id, domain, mime_type, metadata, sort_order, created_at, updated_at, deleted_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-      ON CONFLICT(id) DO UPDATE SET workspace_id = excluded.workspace_id, parent_node_id = excluded.parent_node_id, title = excluded.title, description = excluded.description, url = excluded.url, text_content = excluded.text_content, object_id = excluded.object_id, domain = excluded.domain, mime_type = excluded.mime_type, metadata = excluded.metadata, sort_order = excluded.sort_order, updated_at = excluded.updated_at
+      ON CONFLICT(id) DO UPDATE SET workspace_id = excluded.workspace_id, parent_node_id = excluded.parent_node_id, title = excluded.title, description = excluded.description, url = excluded.url, text_content = excluded.text_content, object_id = excluded.object_id, domain = excluded.domain, mime_type = excluded.mime_type, metadata = excluded.metadata, sort_order = excluded.sort_order, updated_at = excluded.updated_at, deleted_at = NULL
     `);
 
     const softDeleteAnnStmt = this.db.prepare('UPDATE annotations SET deleted_at = ?, updated_at = ? WHERE id = ?');
@@ -617,7 +629,8 @@ export class DatabaseManager extends EventEmitter {
         dom_selector = excluded.dom_selector,
         color = excluded.color,
         note = excluded.note,
-        updated_at = excluded.updated_at
+        updated_at = excluded.updated_at,
+        deleted_at = NULL
     `);
 
     const softDeleteScratchpadStmt = this.db.prepare('UPDATE workspace_scratchpads SET deleted_at = ?, updated_at = ? WHERE id = ?');
@@ -636,6 +649,24 @@ export class DatabaseManager extends EventEmitter {
     this.db.pragma('foreign_keys = OFF');
     try {
       this.db.transaction(() => {
+        const hasEntityUpserts =
+          (payload.workspaces?.upserted?.length || 0) > 0 ||
+          (payload.nodes?.upserted?.length || 0) > 0 ||
+          (payload.resources?.upserted?.length || 0) > 0 ||
+          (payload.annotations?.upserted?.length || 0) > 0;
+
+        // Guard against stale remote upserts resurrecting rows with pending/failed local DELETEs
+        const pendingDeletes = new Set<string>();
+        if (hasEntityUpserts) {
+          const deleteRows = this.db!.prepare(
+            `SELECT entity_type, entity_id FROM sync_outbox
+             WHERE operation = 'DELETE' AND status IN ('PENDING', 'FAILED')`
+          ).all() as Array<{ entity_type: string; entity_id: string }>;
+          for (const row of deleteRows) {
+            pendingDeletes.add(`${row.entity_type}:${row.entity_id}`);
+          }
+        }
+
         // Workspaces deletions
         for (const id of payload.workspaces?.deletedIds || []) {
           softDeleteWsStmt.run(now, now, id);
@@ -643,6 +674,7 @@ export class DatabaseManager extends EventEmitter {
         }
         // Workspaces upserts
         for (const ws of payload.workspaces?.upserted || []) {
+          if (pendingDeletes.has(`workspace:${ws.id}`)) continue;
           const createdAt = parseTimestamp(ws.createdAt, now);
           const updatedAt = parseTimestamp(ws.updatedAt, now);
           const slug = ws.slug || ws.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
@@ -657,6 +689,7 @@ export class DatabaseManager extends EventEmitter {
         }
         // Nodes upserts
         for (const node of payload.nodes?.upserted || []) {
+          if (pendingDeletes.has(`node:${node.id}`)) continue;
           const createdAt = parseTimestamp(node.createdAt, now);
           const updatedAt = parseTimestamp(node.updatedAt, now);
           const sortOrder = parseSortOrder(node.sortOrder, 0);
@@ -684,6 +717,7 @@ export class DatabaseManager extends EventEmitter {
         }
         // Resources upserts
         for (const res of payload.resources?.upserted || []) {
+          if (pendingDeletes.has(`resource:${res.id}`)) continue;
           const createdAt = parseTimestamp(res.createdAt, now);
           const updatedAt = parseTimestamp(res.updatedAt, now);
           const sortOrder = parseSortOrder(res.sortOrder, 0);
@@ -716,6 +750,7 @@ export class DatabaseManager extends EventEmitter {
         }
         // Annotations upserts
         for (const ann of payload.annotations?.upserted || []) {
+          if (pendingDeletes.has(`annotation:${ann.id}`)) continue;
           const createdAt = parseTimestamp(ann.createdAt, now);
           const updatedAt = parseTimestamp(ann.updatedAt, now);
           upsertAnnStmt.run(

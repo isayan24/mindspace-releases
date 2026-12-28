@@ -56,12 +56,12 @@ export interface DesktopBrowserAPI {
 }
 
 export interface DesktopDatabaseAPI {
-  status: () => Promise<{ isOpen: boolean; path: string; walMode: boolean; pendingOutbox: number }>;
+  status: () => Promise<{ isOpen: boolean; path: string; walMode: boolean; pendingOutbox: number; userId: string | null }>;
   workspaces: {
     list: () => Promise<SqliteWorkspace[]>;
     get: (id: string) => Promise<SqliteWorkspace | null>;
-    create: (data: { id?: string; userId?: string; name: string; slug?: string }) => Promise<SqliteWorkspace>;
-    update: (id: string, data: { name?: string; slug?: string }) => Promise<SqliteWorkspace | null>;
+    create: (data: { id?: string; userId?: string; name: string; slug?: string; icon?: string | null; color?: string | null }) => Promise<SqliteWorkspace>;
+    update: (id: string, data: { name?: string; slug?: string; icon?: string | null; color?: string | null }) => Promise<SqliteWorkspace | null>;
     delete: (id: string) => Promise<boolean>;
   };
   nodes: {
@@ -73,11 +73,13 @@ export interface DesktopDatabaseAPI {
       workspaceId: string;
       parentNodeId?: string | null;
       name: string;
+      icon?: string | null;
+      color?: string | null;
       nodeType?: 'MANUAL' | 'SOURCE_GROUP';
       sourceGroupKey?: string | null;
       sortOrder?: number;
     }) => Promise<SqliteNode>;
-    update: (id: string, data: { name: string }) => Promise<SqliteNode | null>;
+    update: (id: string, data: { name?: string; icon?: string | null; color?: string | null }) => Promise<SqliteNode | null>;
     move: (id: string, parentNodeId: string | null, workspaceId?: string) => Promise<SqliteNode>;
     reorder: (id: string, sortOrder: number) => Promise<boolean>;
     delete: (id: string) => Promise<boolean>;
@@ -108,6 +110,7 @@ export interface DesktopDatabaseAPI {
       description?: string | null;
       content?: string;
       url?: string;
+      metadata?: Record<string, unknown>;
     }) => Promise<SqliteResource | null>;
     move: (id: string, workspaceId: string | null, parentNodeId: string | null) => Promise<SqliteResource | null>;
     reorder: (id: string, sortOrder: number) => Promise<boolean>;
@@ -352,7 +355,7 @@ const desktopAPI: MindSpaceDesktopAPI = {
       list: (workspaceId: string) => ipcRenderer.invoke('desktop:db:nodes:list', workspaceId),
       get: (id: string) => ipcRenderer.invoke('desktop:db:nodes:get', id),
       create: (data) => ipcRenderer.invoke('desktop:db:nodes:create', data),
-      update: (id: string, data: { name: string }) => ipcRenderer.invoke('desktop:db:nodes:update', id, data),
+      update: (id: string, data) => ipcRenderer.invoke('desktop:db:nodes:update', id, data),
       move: (id: string, parentNodeId: string | null, workspaceId?: string) =>
         ipcRenderer.invoke('desktop:db:nodes:move', id, parentNodeId, workspaceId),
       reorder: (id: string, sortOrder: number) =>

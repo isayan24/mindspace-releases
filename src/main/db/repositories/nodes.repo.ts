@@ -294,8 +294,51 @@ export class NodesRepository {
     const now = Date.now();
     const targetWorkspaceId = workspaceId || existing.workspace_id;
 
+    // 3. Validate target parent exists, is active, and belongs to targetWorkspaceId
+    if (parentNodeId !== null) {
+      const parent = this.get(parentNodeId);
+      if (!parent) {
+        throw new Error(`Destination container not found: ${parentNodeId}`);
+      }
+      if (parent.workspace_id !== targetWorkspaceId) {
+        throw new Error('Destination container does not belong to the target workspace');
+      }
+    }
+
     return this.db.transaction(() => {
+      const isCrossWorkspace = targetWorkspaceId !== existing.workspace_id;
       this.moveStmt.run(parentNodeId, targetWorkspaceId, now, id);
+
+      if (isCrossWorkspace) {
+        // Use subquery instead of IN (?,?,...) to avoid SQLite bind-parameter limits on large subtrees
+        this.db
+          .prepare(`
+            WITH RECURSIVE subtree(id, depth) AS (
+              SELECT id, 0 FROM nodes WHERE id = ? AND user_id = ? AND deleted_at IS NULL
+              UNION ALL
+              SELECT n.id, s.depth + 1 FROM nodes n
+              JOIN subtree s ON n.parent_node_id = s.id
+              WHERE n.user_id = ? AND n.deleted_at IS NULL AND s.depth < 64
+            )
+            UPDATE nodes SET workspace_id = ?, updated_at = ?
+            WHERE user_id = ? AND deleted_at IS NULL AND id IN (SELECT id FROM subtree WHERE id != ?)
+          `)
+          .run(id, existing.user_id, existing.user_id, targetWorkspaceId, now, existing.user_id, id);
+
+        this.db
+          .prepare(`
+            WITH RECURSIVE subtree(id, depth) AS (
+              SELECT id, 0 FROM nodes WHERE id = ? AND user_id = ? AND deleted_at IS NULL
+              UNION ALL
+              SELECT n.id, s.depth + 1 FROM nodes n
+              JOIN subtree s ON n.parent_node_id = s.id
+              WHERE n.user_id = ? AND n.deleted_at IS NULL AND s.depth < 64
+            )
+            UPDATE resources SET workspace_id = ?, updated_at = ?
+            WHERE user_id = ? AND deleted_at IS NULL AND parent_node_id IN (SELECT id FROM subtree)
+          `)
+          .run(id, existing.user_id, existing.user_id, targetWorkspaceId, now, existing.user_id);
+      }
 
       this.outbox.recordOperation({
         userId: existing.user_id,
@@ -346,6 +389,33 @@ export class NodesRepository {
 
     return this.db.transaction(() => {
       const info = this.softDeleteStmt.run(now, now, id);
+      this.db
+        .prepare(`
+          WITH RECURSIVE subtree(id, depth) AS (
+            SELECT id, 0 FROM nodes WHERE id = ? AND user_id = ?
+            UNION ALL
+            SELECT n.id, s.depth + 1 FROM nodes n
+            JOIN subtree s ON n.parent_node_id = s.id
+            WHERE n.user_id = ? AND s.depth < 64
+          )
+          UPDATE nodes SET deleted_at = ?, updated_at = ?
+          WHERE user_id = ? AND deleted_at IS NULL AND id IN (SELECT id FROM subtree)
+        `)
+        .run(id, existing.user_id, existing.user_id, now, now, existing.user_id);
+      this.db
+        .prepare(`
+          WITH RECURSIVE subtree(id, depth) AS (
+            SELECT id, 0 FROM nodes WHERE id = ? AND user_id = ?
+            UNION ALL
+            SELECT n.id, s.depth + 1 FROM nodes n
+            JOIN subtree s ON n.parent_node_id = s.id
+            WHERE n.user_id = ? AND s.depth < 64
+          )
+          UPDATE resources SET deleted_at = ?, updated_at = ?
+          WHERE user_id = ? AND deleted_at IS NULL AND parent_node_id IN (SELECT id FROM subtree)
+        `)
+        .run(id, existing.user_id, existing.user_id, now, now, existing.user_id);
+
       if (info.changes > 0) {
         this.outbox.recordOperation({
           userId: existing.user_id,

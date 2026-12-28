@@ -1,6 +1,7 @@
 import { app, WebContentsView, BrowserWindow, session, shell, clipboard, net, Menu, type MenuItemConstructorOptions } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import type { DatabaseManager } from './db/database';
 import type { MediaManager } from './media/media-manager';
 import type { SqliteResource } from './db/types';
@@ -246,6 +247,18 @@ export class DesktopBrowserManager {
           // Ignore removal errors on dead view
         }
         if (this.activeViewId === id) {
+          this.activeViewId = null;
+          this.lastBounds = null;
+          if (this.windowListenersCleanup) {
+            this.windowListenersCleanup();
+            this.windowListenersCleanup = null;
+          }
+          if (this.isHtmlFullScreen) {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.setFullScreen(false);
+            }
+            this.isHtmlFullScreen = false;
+          }
           this.sendEvent({
             type: 'error',
             errorCode: -1,
@@ -594,7 +607,7 @@ export class DesktopBrowserManager {
           }
         }
       }
-      // Only clear activeViewId, bounds, and window listeners if this specific view was active
+      // Only clear activeViewId, bounds, fullscreen, and window listeners if this specific view was active
       if (this.activeViewId === targetViewId) {
         this.activeViewId = null;
         if (this.windowListenersCleanup) {
@@ -602,6 +615,12 @@ export class DesktopBrowserManager {
           this.windowListenersCleanup = null;
         }
         this.lastBounds = null;
+        if (this.isHtmlFullScreen) {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.setFullScreen(false);
+          }
+          this.isHtmlFullScreen = false;
+        }
       }
       return true;
     }
@@ -1230,22 +1249,80 @@ export class DesktopBrowserManager {
 
       // 5. Native Chromium Compositor fallback: copyImageAt + clipboard.readImage
       if (!buffer && view && !view.webContents.isDestroyed() && point) {
+        const availableFormats = clipboard.availableFormats();
+        const hasOpaqueBinaryFormats = availableFormats.some(
+          (fmt) =>
+            !fmt.startsWith('text/plain') &&
+            !fmt.startsWith('text/html') &&
+            !fmt.startsWith('text/rtf') &&
+            !fmt.startsWith('image/'),
+        );
+        const hasImageFormat = availableFormats.some((fmt) => fmt.startsWith('image/'));
+        const snapshot = hasOpaqueBinaryFormats
+          ? null
+          : {
+              text: clipboard.readText(),
+              html: clipboard.readHTML(),
+              rtf: clipboard.readRTF(),
+              image: hasImageFormat ? clipboard.readImage() : null,
+            };
+        let capturedImageHash: string | null = null;
         try {
-          const previousClipboardText = clipboard.readText();
-          view.webContents.copyImageAt(point.x, point.y);
-          // Wait 60ms for compositor to copy to system clipboard
-          await new Promise((r) => setTimeout(r, 60));
-          const nativeImg = clipboard.readImage();
-          if (!nativeImg.isEmpty()) {
-            buffer = nativeImg.toPNG();
-            mimeType = 'image/png';
-            filename = `capture-${Date.now()}.png`;
-          }
-          if (previousClipboardText) {
-            clipboard.writeText(previousClipboardText);
+          if (!hasOpaqueBinaryFormats) {
+            clipboard.clear();
+            view.webContents.copyImageAt(point.x, point.y);
+
+            // Poll briefly for the compositor to publish the image (handles slow Linux/Wayland compositors)
+            let nativeImg = clipboard.readImage();
+            for (let attempt = 0; attempt < 6 && nativeImg.isEmpty(); attempt++) {
+              await new Promise((r) => setTimeout(r, 40));
+              nativeImg = clipboard.readImage();
+            }
+
+            if (!nativeImg.isEmpty()) {
+              buffer = nativeImg.toPNG();
+              capturedImageHash = crypto.createHash('sha256').update(buffer).digest('hex');
+              mimeType = 'image/png';
+              filename = `capture-${Date.now()}.png`;
+            }
+          } else {
+            // Skip destructive clipboard clear when user holds custom binary, bookmark, or file-list clipboard formats
+            console.warn(
+              '[DesktopBrowserManager] Skipping copyImageAt clipboard fallback to preserve existing clipboard formats.',
+            );
           }
         } catch (compErr) {
           console.warn('[DesktopBrowserManager] copyImageAt fallback failed:', compErr);
+        } finally {
+          if (snapshot) {
+            try {
+              // Avoid clobbering clipboard if the user copied text, HTML, RTF, or another image during the poll window
+              const currentText = clipboard.readText();
+              const currentHtml = clipboard.readHTML();
+              const currentRtf = clipboard.readRTF();
+              const currentImg = clipboard.readImage();
+              const isTextuallyEmpty = !currentText && !currentHtml && !currentRtf;
+              const isSameCapturedImage =
+                capturedImageHash !== null &&
+                !currentImg.isEmpty() &&
+                crypto.createHash('sha256').update(currentImg.toPNG()).digest('hex') ===
+                  capturedImageHash;
+              if ((isTextuallyEmpty && currentImg.isEmpty()) || isSameCapturedImage) {
+                const restoreData: Electron.Data = {};
+                if (snapshot.text) restoreData.text = snapshot.text;
+                if (snapshot.html) restoreData.html = snapshot.html;
+                if (snapshot.rtf) restoreData.rtf = snapshot.rtf;
+                if (snapshot.image && !snapshot.image.isEmpty()) restoreData.image = snapshot.image;
+                if (Object.keys(restoreData).length > 0) {
+                  clipboard.write(restoreData);
+                } else if (isSameCapturedImage) {
+                  clipboard.clear();
+                }
+              }
+            } catch {
+              // Ignore clipboard restore failures on teardown
+            }
+          }
         }
       }
 

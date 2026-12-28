@@ -8,41 +8,53 @@ export interface AuthFlowOptions {
   mainWindow: BrowserWindow;
 }
 
+const ALLOWED_SESSION_COOKIE_NAMES = new Set([
+  '__Secure-mindspace.session_token',
+  'mindspace.session_token',
+  '__Secure-better-auth.session_token',
+  'better-auth.session_token',
+]);
+
 export class DesktopAuthService {
   private activeServer: http.Server | null = null;
+  private isListening = false;
+  private pendingOpenUrls: string[] = [];
   private pendingTimeout: NodeJS.Timeout | null = null;
-  private validStates = new Set<string>();
-  private pendingResolvers: Array<(res: { success: boolean; error?: string }) => void> = [];
+  private pendingByState = new Map<string, (res: { success: boolean; error?: string }) => void>();
 
   async startGoogleAuth({ appUrl, apiUrl, mainWindow }: AuthFlowOptions): Promise<{ success: boolean; error?: string }> {
     return new Promise((resolve) => {
-      this.pendingResolvers.push(resolve);
-
       const state = crypto.randomBytes(16).toString('hex');
-      this.validStates.add(state);
+      this.pendingByState.set(state, resolve);
 
       // Reset the 5-minute timeout on every attempt
       if (this.pendingTimeout) {
         clearTimeout(this.pendingTimeout);
       }
       this.pendingTimeout = setTimeout(() => {
-        this.notifyResolvers({ success: false, error: 'Authentication timed out after 5 minutes' });
+        this.notifyAll({ success: false, error: 'Authentication timed out after 5 minutes' });
         this.cleanup();
       }, 5 * 60 * 1000);
 
-      // If a loopback server is already running, register state and open external browser immediately
-      if (this.activeServer && this.activeServer.listening) {
-        const address = this.activeServer.address();
-        const activePort = typeof address === 'object' && address ? address.port : 4002;
-        const authRedirectUrl = `${appUrl}/login?desktop_port=${activePort}&desktop_state=${state}`;
-        console.log(`[Desktop Auth] Reusing existing server on port ${activePort} with new state: ${state}`);
-        shell.openExternal(authRedirectUrl);
+      // Reuse an existing server (either already listening or currently binding) to avoid leaking duplicate servers
+      if (this.activeServer) {
+        if (this.isListening) {
+          const address = this.activeServer.address();
+          const activePort = typeof address === 'object' && address ? address.port : 4002;
+          const authRedirectUrl = `${appUrl}/login?desktop_port=${activePort}&desktop_state=${state}`;
+          shell.openExternal(authRedirectUrl);
+        } else {
+          // Queue until 'listening' emits so the bound port is known
+          this.pendingOpenUrls.push(`${appUrl}/login?desktop_port=__PORT__&desktop_state=${state}`);
+        }
         return;
       }
 
       const preferredPort = 4002;
 
       const server = http.createServer(async (req, res) => {
+        let matchedState: string | null = null;
+        let resolveMatched: ((res: { success: boolean; error?: string }) => void) | null = null;
         try {
           if (!req.url?.startsWith('/callback')) {
             res.writeHead(404, { 'Content-Type': 'text/plain' });
@@ -52,30 +64,41 @@ export class DesktopAuthService {
 
           const currentAddress = server.address();
           const boundPort = typeof currentAddress === 'object' && currentAddress ? currentAddress.port : preferredPort;
-          const callbackUrl = new URL(req.url, `http://127.0.0.1:${boundPort}`);
+          let callbackUrl: URL;
+          try {
+            callbackUrl = new URL(req.url, `http://127.0.0.1:${boundPort}`);
+          } catch {
+            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            res.end('Malformed callback URL');
+            return;
+          }
+
           const returnedState = callbackUrl.searchParams.get('state');
-          const cookieName = callbackUrl.searchParams.get('cookieName') || '__Secure-mindspace.session_token';
-          let cookieValue = callbackUrl.searchParams.get('cookieValue') || callbackUrl.searchParams.get('token');
+          const rawCookieName = callbackUrl.searchParams.get('cookieName') || '__Secure-mindspace.session_token';
+          const cookieValue = callbackUrl.searchParams.get('cookieValue') || callbackUrl.searchParams.get('token');
 
-          console.log('[Desktop Auth] Received loopback callback:', {
-            url: req.url,
-            returnedState,
-            validStates: Array.from(this.validStates),
-            cookieName,
-            hasValue: Boolean(cookieValue),
-            valuePreview: cookieValue ? `${cookieValue.slice(0, 15)}...` : null,
-          });
-
-          const isStateValid = returnedState ? this.validStates.has(returnedState) : false;
+          const isStateValid = Boolean(returnedState && this.pendingByState.has(returnedState));
+          const isCookieNameValid = ALLOWED_SESSION_COOKIE_NAMES.has(rawCookieName);
+          const cookieName = isCookieNameValid ? rawCookieName : '';
           const isValueValid = Boolean(
             cookieValue &&
-            cookieValue !== 'undefined' &&
-            cookieValue !== 'null' &&
-            cookieValue.trim().length > 0
+              cookieValue !== 'undefined' &&
+              cookieValue !== 'null' &&
+              cookieValue.trim().length > 0,
           );
 
-          if (!isStateValid || !isValueValid) {
-            console.error('[Desktop Auth] Loopback validation failed:', { isStateValid, isValueValid });
+          console.log('[Desktop Auth] Received loopback callback:', {
+            isStateValid,
+            isCookieNameValid,
+            hasValue: Boolean(cookieValue),
+          });
+
+          if (!isStateValid || !isCookieNameValid || !isValueValid || !returnedState) {
+            console.error('[Desktop Auth] Loopback validation failed:', {
+              isStateValid,
+              isCookieNameValid,
+              isValueValid,
+            });
             res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
             res.end(`
               <!DOCTYPE html>
@@ -89,18 +112,19 @@ export class DesktopAuthService {
                 </body>
               </html>
             `);
-            this.notifyResolvers({ success: false, error: 'Invalid state or missing token' });
-            this.cleanup();
             return;
           }
 
-          // At this point cookieValue is guaranteed valid and non-null
-          let finalCookieValue = cookieValue!;
+          // Consume ONLY this single-use CSRF state token so overlapping attempts stay isolated,
+          // while keeping a local reference so catch() ALWAYS settles this promise on error.
+          matchedState = returnedState;
+          resolveMatched = this.pendingByState.get(matchedState) ?? null;
+          this.pendingByState.delete(matchedState);
 
-          // If raw token arrived without HMAC signature and secret is available in env, sign it with base64url
+          let finalCookieValue = cookieValue!;
           const secret = process.env.BETTER_AUTH_SECRET || process.env.SESSION_SECRET;
           if (!finalCookieValue.includes('.') && secret) {
-            const signature = crypto.createHmac('sha256', secret).update(finalCookieValue).digest('base64url');
+            const signature = crypto.createHmac('sha256', secret).update(finalCookieValue).digest('base64');
             finalCookieValue = `${finalCookieValue}.${signature}`;
           }
 
@@ -115,17 +139,11 @@ export class DesktopAuthService {
 
           const appOrigin = new URL(appUrl);
           const apiOrigin = new URL(apiUrl);
-
           const insecureCookieName = cookieName.replace(/^__Secure-/, '');
           const secureCookieName = cookieName.startsWith('__Secure-') ? cookieName : `__Secure-${cookieName}`;
 
-          console.log(
-            `[Desktop Auth] Applying session cookies: secureName=${secureCookieName}, insecureName=${insecureCookieName}, expires=${new Date(expirationDate * 1000).toISOString()}`
-          );
-
           const cookieSpecs: Array<Parameters<typeof session.defaultSession.cookies.set>[0]> = [];
 
-          // 1. App URL (e.g. https://mindspace-v1.vercel.app or http://localhost:3000)
           if (appOrigin.protocol === 'https:') {
             cookieSpecs.push({
               url: appUrl,
@@ -149,7 +167,6 @@ export class DesktopAuthService {
             expirationDate,
           });
 
-          // 2. API URL (e.g. https://secondbrain-f35w.onrender.com or http://localhost:4000)
           if (apiOrigin.protocol === 'https:') {
             cookieSpecs.push({
               url: apiUrl,
@@ -184,27 +201,29 @@ export class DesktopAuthService {
             });
           }
 
+          let cookiesSetCount = 0;
           for (const spec of cookieSpecs) {
             try {
               await session.defaultSession.cookies.set(spec);
-              console.log(
-                `[Desktop Auth] Set persistent cookie "${spec.name}" for ${spec.url} (expires: ${new Date((spec.expirationDate || 0) * 1000).toISOString()})`
-              );
+              cookiesSetCount += 1;
             } catch (err) {
               console.error(`[Desktop Auth] Failed to set cookie "${spec.name}" for ${spec.url}:`, err);
             }
           }
 
-          // Force Chromium to flush in-memory cookie store to disk SQLite database immediately
+          if (cookiesSetCount === 0) {
+            const errMsg = 'Failed to persist session cookies in desktop browser store.';
+            res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end(errMsg);
+            resolveMatched?.({ success: false, error: errMsg });
+            return;
+          }
+
           try {
             await session.defaultSession.cookies.flushStore();
-            console.log('[Desktop Auth] Flushed cookie store to persistent disk');
           } catch (flushErr) {
             console.error('[Desktop Auth] Failed to flush cookie store:', flushErr);
           }
-
-          const currentCookies = await session.defaultSession.cookies.get({});
-          console.log('[Desktop Auth] Electron session now has cookies:', currentCookies.map((c) => c.name));
 
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end(`
@@ -229,7 +248,6 @@ export class DesktopAuthService {
             </html>
           `);
 
-          // Bring Electron window to front and reload
           if (!mainWindow.isDestroyed()) {
             if (process.platform !== 'linux' && mainWindow.isMinimized()) {
               mainWindow.restore();
@@ -243,25 +261,50 @@ export class DesktopAuthService {
             }
           }
 
-          this.notifyResolvers({ success: true });
+          resolveMatched?.({ success: true });
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : 'Unknown error during authentication callback';
           console.error('[Desktop Auth] Callback processing error:', message);
-          this.notifyResolvers({ success: false, error: message });
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Authentication callback failed. Please try signing in again.');
+          }
+          if (resolveMatched) {
+            resolveMatched({ success: false, error: message });
+          } else if (matchedState) {
+            const resolver = this.pendingByState.get(matchedState);
+            this.pendingByState.delete(matchedState);
+            resolver?.({ success: false, error: message });
+          } else {
+            this.notifyAll({ success: false, error: message });
+          }
         } finally {
-          this.cleanup();
+          // Only close the loopback server once every pending auth state has settled
+          if (this.pendingByState.size === 0) {
+            this.cleanup(false);
+          }
         }
       });
 
       this.activeServer = server;
+      this.isListening = false;
 
       const startListening = (port: number) => {
+        server.removeAllListeners('listening');
         server.listen(port, '127.0.0.1', () => {
+          this.isListening = true;
           const addr = server.address();
           const boundPort = typeof addr === 'object' && addr ? addr.port : port;
           const authRedirectUrl = `${appUrl}/login?desktop_port=${boundPort}&desktop_state=${state}`;
           console.log(`[Desktop Auth] Loopback server listening on 127.0.0.1:${boundPort}`);
           shell.openExternal(authRedirectUrl);
+          if (this.pendingOpenUrls.length > 0) {
+            const queued = [...this.pendingOpenUrls];
+            this.pendingOpenUrls = [];
+            for (const template of queued) {
+              shell.openExternal(template.replace('__PORT__', String(boundPort)));
+            }
+          }
         });
       };
 
@@ -271,7 +314,7 @@ export class DesktopAuthService {
           startListening(0);
           return;
         }
-        this.notifyResolvers({ success: false, error: `Failed to bind local loopback server: ${err.message}` });
+        this.notifyAll({ success: false, error: `Failed to bind local loopback server: ${err.message}` });
         this.cleanup();
       });
 
@@ -279,24 +322,37 @@ export class DesktopAuthService {
     });
   }
 
-  private notifyResolvers(result: { success: boolean; error?: string }): void {
-    const resolvers = [...this.pendingResolvers];
-    this.pendingResolvers = [];
-    for (const res of resolvers) {
-      res(result);
+  private notifyAll(result: { success: boolean; error?: string }): void {
+    const entries = Array.from(this.pendingByState.values());
+    this.pendingByState.clear();
+    for (const resolve of entries) {
+      resolve(result);
     }
   }
 
-  cleanup(): void {
+  cleanup(forceCloseConnections = true): void {
     if (this.pendingTimeout) {
       clearTimeout(this.pendingTimeout);
       this.pendingTimeout = null;
     }
-    this.validStates.clear();
-    this.pendingResolvers = [];
+    this.isListening = false;
+    this.pendingOpenUrls = [];
+    if (this.pendingByState.size > 0) {
+      this.notifyAll({ success: false, error: 'Authentication attempt was cancelled.' });
+    }
     if (this.activeServer) {
-      this.activeServer.close();
+      const server = this.activeServer;
       this.activeServer = null;
+      server.closeIdleConnections?.();
+      server.close();
+      if (forceCloseConnections) {
+        server.closeAllConnections?.();
+      } else {
+        const drainTimer = setTimeout(() => {
+          server.closeAllConnections?.();
+        }, 500);
+        drainTimer.unref?.();
+      }
     }
   }
 }

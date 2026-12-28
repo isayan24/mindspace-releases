@@ -73,10 +73,11 @@ const TARGET_APP_URL =
   process.env.MINDSPACE_APP_URL ||
   process.env.SECONDBRAIN_APP_URL ||
   (app.isPackaged ? DEFAULT_APP_URL : 'http://localhost:3000');
-const TARGET_API_URL =
+const TARGET_API_URL = (
   process.env.MINDSPACE_API_URL ||
   process.env.SECONDBRAIN_API_URL ||
-  (app.isPackaged ? DEFAULT_API_URL : 'http://localhost:4000');
+  (app.isPackaged ? DEFAULT_API_URL : 'http://localhost:4000')
+).replace(/\/+$/, '');
 
 const appOrigin = URL.parse(TARGET_APP_URL)?.origin;
 
@@ -676,8 +677,31 @@ app.whenReady().then(async () => {
   }
 
   // Register privileged saveme-media protocol handler
+  const withMediaCorsHeaders = (request: Request, response: Response): Response => {
+    const headers = new Headers(response.headers);
+    const origin = request.headers.get('origin');
+    if (origin && appOrigin && origin === appOrigin) {
+      headers.set('Access-Control-Allow-Origin', origin);
+      headers.set('Access-Control-Allow-Credentials', 'true');
+      headers.set('Vary', 'Origin');
+    }
+    headers.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  };
+
   protocol.handle('saveme-media', async (request) => {
     try {
+      if (request.method === 'OPTIONS') {
+        return withMediaCorsHeaders(request, new Response(null, { status: 204 }));
+      }
+      if (!dbManager.isOpen()) {
+        return withMediaCorsHeaders(request, new Response('Database not open', { status: 503 }));
+      }
       const parsedUrl = new URL(request.url);
       let idOrObjectId = parsedUrl.hostname;
       if (idOrObjectId === 'object' || idOrObjectId === 'media' || !idOrObjectId) {
@@ -685,7 +709,7 @@ app.whenReady().then(async () => {
       }
       idOrObjectId = idOrObjectId.split('/')[0]?.split('?')[0] || '';
       if (!idOrObjectId) {
-        return new Response('Invalid Media ID', { status: 400 });
+        return withMediaCorsHeaders(request, new Response('Invalid Media ID', { status: 400 }));
       }
 
       const response = await mediaManager.handleProtocolRequest(
@@ -694,25 +718,23 @@ app.whenReady().then(async () => {
         getSessionCookieHeader
       );
 
-      // Attach CORS headers so renderer requests from localhost:3000 don't get blocked
-      const headers = new Headers(response.headers);
-      const origin = request.headers.get('origin');
-      if (origin) {
-        headers.set('Access-Control-Allow-Origin', origin);
-        headers.set('Access-Control-Allow-Credentials', 'true');
-      } else {
-        headers.set('Access-Control-Allow-Origin', '*');
+      if (request.method === 'HEAD') {
+        response.body?.cancel().catch(() => {});
+        return withMediaCorsHeaders(
+          request,
+          new Response(null, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: response.headers,
+          }),
+        );
       }
-      headers.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
 
-      return new Response(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      });
+      // Attach CORS headers so renderer requests from appOrigin don't get blocked
+      return withMediaCorsHeaders(request, response);
     } catch (err) {
       console.error('[saveme-media] Protocol request error:', err);
-      return new Response('Media Protocol Error', { status: 500 });
+      return withMediaCorsHeaders(request, new Response('Media Protocol Error', { status: 500 }));
     }
   });
 
@@ -768,24 +790,26 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on('window-all-closed', () => {
+let didRunShutdownCleanup = false;
+function runShutdownCleanup() {
+  if (didRunShutdownCleanup) return;
+  didRunShutdownCleanup = true;
   stopReconnectPolling();
   syncWorker?.stop();
   browserManager.cleanup();
   authService.cleanup();
   dbManager.close();
   session.defaultSession.cookies.flushStore().catch(() => {});
-  // On Linux/Arch, closing all windows quits the app
+}
+
+app.on('window-all-closed', () => {
+  // On macOS, closing the last window keeps the process alive; defer cleanup to will-quit
   if (process.platform !== 'darwin') {
+    runShutdownCleanup();
     app.quit();
   }
 });
 
 app.on('will-quit', () => {
-  stopReconnectPolling();
-  syncWorker?.stop();
-  browserManager.cleanup();
-  authService.cleanup();
-  dbManager.close();
-  session.defaultSession.cookies.flushStore().catch(() => {});
+  runShutdownCleanup();
 });
