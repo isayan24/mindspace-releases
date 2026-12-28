@@ -2,6 +2,7 @@ import { app, BrowserWindow, shell, ipcMain, session, protocol, nativeTheme, Men
 import path from 'node:path';
 import fs from 'node:fs';
 import net from 'node:net';
+import { fileURLToPath } from 'node:url';
 import { config as loadDotenv } from 'dotenv';
 
 // Load environment variables from repo root .env and local .env
@@ -16,6 +17,7 @@ import { setupSyncIpc } from './sync/ipc';
 import { MediaManager } from './media/media-manager';
 import { setupMediaIpc } from './media/media-ipc';
 import { handleDesktopInputEvent } from './shortcuts';
+import { createGuardedIpcMain, type GuardedIpcMain, type IpcSenderPolicy } from './ipc-security';
 
 // Register privileged custom protocols before app.whenReady()
 protocol.registerSchemesAsPrivileged([
@@ -76,11 +78,47 @@ const TARGET_API_URL =
   process.env.SECONDBRAIN_API_URL ||
   (app.isPackaged ? DEFAULT_API_URL : 'http://localhost:4000');
 
+const appOrigin = URL.parse(TARGET_APP_URL)?.origin;
+
+const BROWSER_VIEW_ALLOWED_IPC_CHANNELS = new Set([
+  'desktop:browser-save-snippet',
+  'desktop:db:annotations:list-by-url',
+  'desktop:db:annotations:create',
+  'desktop:db:annotations:update',
+  'desktop:db:annotations:delete',
+]);
+
+const OFFLINE_ALLOWED_IPC_CHANNELS = new Set(['desktop:retry-connection']);
+
 function getOfflineHtmlPath(): string {
   const distPath = path.join(__dirname, 'offline.html');
   if (fs.existsSync(distPath)) return distPath;
   return path.join(__dirname, '../src/renderer/offline.html');
 }
+
+const ipcSenderPolicy: IpcSenderPolicy = {
+  getMainWindow: () => mainWindow,
+  appOrigin,
+  isOfflinePageUrl: (url: string) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'file:') return false;
+      const expected = path.resolve(getOfflineHtmlPath());
+      const actual = path.resolve(fileURLToPath(parsed));
+      return process.platform === 'win32'
+        ? actual.toLowerCase() === expected.toLowerCase()
+        : actual === expected;
+    } catch {
+      return false;
+    }
+  },
+  isRegisteredBrowserView: (wc) => browserManager.isRegisteredWebContents(wc),
+};
+
+const guardedIpcMain: GuardedIpcMain = createGuardedIpcMain(ipcMain, ipcSenderPolicy, {
+  allowOfflineChannels: OFFLINE_ALLOWED_IPC_CHANNELS,
+  allowBrowserViewChannels: BROWSER_VIEW_ALLOWED_IPC_CHANNELS,
+});
 
 let reconnectInterval: NodeJS.Timeout | null = null;
 let isNavigatingToApp = false;
@@ -308,7 +346,8 @@ async function createMainWindow(): Promise<BrowserWindow> {
   });
 
   // Register load handlers before loading URL
-  window.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+  window.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame) return;
     console.warn(`[MindSpace Desktop] did-fail-load: code=${errorCode} desc=${errorDescription} url=${validatedURL}`);
     if (errorCode === -3) return; // Aborted
     if (!validatedURL.startsWith('file://')) {
@@ -319,7 +358,7 @@ async function createMainWindow(): Promise<BrowserWindow> {
   window.webContents.on('did-finish-load', () => {
     const currentUrl = window.webContents.getURL();
     console.log(`[MindSpace Desktop] did-finish-load: ${currentUrl}`);
-    if (currentUrl.startsWith(TARGET_APP_URL)) {
+    if (appOrigin && URL.parse(currentUrl)?.origin === appOrigin) {
       isOfflinePageActive = false;
       stopReconnectPolling();
     }
@@ -351,7 +390,7 @@ async function createMainWindow(): Promise<BrowserWindow> {
 
 // Register IPC handlers with sender validation
 function setupIpcHandlers() {
-  ipcMain.handle('desktop:open-external', async (_event, url: unknown) => {
+  guardedIpcMain.handle('desktop:open-external', async (_event, url: unknown) => {
     if (typeof url !== 'string') return false;
     try {
       const parsed = new URL(url);
@@ -365,7 +404,7 @@ function setupIpcHandlers() {
     return false;
   });
 
-  ipcMain.handle('desktop:retry-connection', async (_event) => {
+  guardedIpcMain.handle('desktop:retry-connection', async (_event) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       try {
         await mainWindow.loadURL(TARGET_APP_URL);
@@ -375,7 +414,7 @@ function setupIpcHandlers() {
     }
   });
 
-  ipcMain.handle('desktop:start-google-auth', async (_event) => {
+  guardedIpcMain.handle('desktop:start-google-auth', async (_event) => {
     if (!mainWindow || mainWindow.isDestroyed()) {
       return { success: false, error: 'Main window unavailable' };
     }
@@ -387,7 +426,7 @@ function setupIpcHandlers() {
   });
 
   // Native Clipboard Image Writing
-  ipcMain.handle('desktop:clipboard:write-image', async (_event, payload: unknown) => {
+  guardedIpcMain.handle('desktop:clipboard:write-image', async (_event, payload: unknown) => {
     try {
       if (!payload || typeof payload !== 'object') return false;
       const { dataUrl, buffer } = payload as { dataUrl?: string; buffer?: ArrayBuffer | Uint8Array };
@@ -414,7 +453,7 @@ function setupIpcHandlers() {
   });
 
   // App & View Control IPC Handlers
-  ipcMain.handle('desktop:toggle-devtools', async () => {
+  guardedIpcMain.handle('desktop:toggle-devtools', async () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.toggleDevTools();
       return true;
@@ -422,7 +461,7 @@ function setupIpcHandlers() {
     return false;
   });
 
-  ipcMain.handle('desktop:reload', async () => {
+  guardedIpcMain.handle('desktop:reload', async () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.reload();
       return true;
@@ -430,7 +469,7 @@ function setupIpcHandlers() {
     return false;
   });
 
-  ipcMain.handle('desktop:zoom', async (_event, action: unknown) => {
+  guardedIpcMain.handle('desktop:zoom', async (_event, action: unknown) => {
     if (!mainWindow || mainWindow.isDestroyed()) return 0;
     const current = mainWindow.webContents.getZoomLevel();
     let next = current;
@@ -441,7 +480,7 @@ function setupIpcHandlers() {
     return next;
   });
 
-  ipcMain.handle('desktop:get-app-info', async () => {
+  guardedIpcMain.handle('desktop:get-app-info', async () => {
     return {
       version: app.getVersion() || process.env.npm_package_version || '0.0.1',
       platform: process.platform,
@@ -450,7 +489,7 @@ function setupIpcHandlers() {
   });
 
   // Browser View IPC Handlers
-  ipcMain.handle(
+  guardedIpcMain.handle(
     'desktop:browser-attach',
     async (
       _event,
@@ -489,7 +528,7 @@ function setupIpcHandlers() {
     }
   );
 
-  ipcMain.handle(
+  guardedIpcMain.handle(
     'desktop:browser-set-workspace-context',
     async (_event, viewId: unknown, workspaceId?: unknown, parentNodeId?: unknown) => {
       const targetViewId = typeof viewId === 'string' ? viewId : '';
@@ -499,17 +538,17 @@ function setupIpcHandlers() {
     }
   );
 
-  ipcMain.handle('desktop:browser-destroy-view', async (_event, viewId: unknown) => {
+  guardedIpcMain.handle('desktop:browser-destroy-view', async (_event, viewId: unknown) => {
     if (typeof viewId !== 'string') return false;
     return browserManager.destroyView(viewId);
   });
 
-  ipcMain.handle('desktop:browser-inactivate-view', async (_event, viewId: unknown) => {
+  guardedIpcMain.handle('desktop:browser-inactivate-view', async (_event, viewId: unknown) => {
     if (typeof viewId !== 'string') return false;
     return browserManager.inactivateView(viewId);
   });
 
-  ipcMain.handle('desktop:browser-update-bounds', async (_event, bounds: unknown) => {
+  guardedIpcMain.handle('desktop:browser-update-bounds', async (_event, bounds: unknown) => {
     if (!bounds || typeof bounds !== 'object') return false;
     const b = bounds as Record<string, unknown>;
     if (
@@ -528,41 +567,41 @@ function setupIpcHandlers() {
     });
   });
 
-  ipcMain.handle('desktop:browser-detach', async (_event, viewId?: unknown) => {
+  guardedIpcMain.handle('desktop:browser-detach', async (_event, viewId?: unknown) => {
     return browserManager.detach(typeof viewId === 'string' ? viewId : undefined);
   });
 
-  ipcMain.handle('desktop:browser-set-visible', async (_event, visible: unknown) => {
+  guardedIpcMain.handle('desktop:browser-set-visible', async (_event, visible: unknown) => {
     return browserManager.setVisible(Boolean(visible));
   });
 
-  ipcMain.handle('desktop:browser-navigate', async (_event, url: unknown) => {
+  guardedIpcMain.handle('desktop:browser-navigate', async (_event, url: unknown) => {
     if (typeof url !== 'string') return false;
     return browserManager.navigate(url);
   });
 
-  ipcMain.handle('desktop:browser-go-back', async () => {
+  guardedIpcMain.handle('desktop:browser-go-back', async () => {
     return browserManager.goBack();
   });
 
-  ipcMain.handle('desktop:browser-go-forward', async () => {
+  guardedIpcMain.handle('desktop:browser-go-forward', async () => {
     return browserManager.goForward();
   });
 
-  ipcMain.handle('desktop:browser-reload', async () => {
+  guardedIpcMain.handle('desktop:browser-reload', async () => {
     return browserManager.reload();
   });
 
-  ipcMain.handle('desktop:browser-stop', async () => {
+  guardedIpcMain.handle('desktop:browser-stop', async () => {
     return browserManager.stop();
   });
 
-  ipcMain.handle('desktop:browser-jump-to-annotation', async (_event, annotationId: unknown) => {
+  guardedIpcMain.handle('desktop:browser-jump-to-annotation', async (_event, annotationId: unknown) => {
     if (typeof annotationId !== 'string') return false;
     return browserManager.jumpToAnnotation(annotationId);
   });
 
-  ipcMain.handle('desktop:browser-save-snippet', async (_event, payload: unknown) => {
+  guardedIpcMain.handle('desktop:browser-save-snippet', async (_event, payload: unknown) => {
     if (!payload || typeof payload !== 'object') return false;
     const { text, url, title, workspaceId, parentNodeId } = payload as {
       text: string;
@@ -700,9 +739,10 @@ app.whenReady().then(async () => {
       mediaManager,
       syncWorker,
       clearCookies: clearSessionCookies,
+      ipc: guardedIpcMain,
     });
-    setupSyncIpc(syncWorker);
-    setupMediaIpc(mediaManager, dbManager);
+    setupSyncIpc(syncWorker, guardedIpcMain);
+    setupMediaIpc(mediaManager, dbManager, guardedIpcMain);
   } catch (err) {
     console.error('[MindSpace Desktop] Failed to setup IPC modules:', err);
   }

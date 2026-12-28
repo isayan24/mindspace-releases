@@ -95,6 +95,15 @@ export class DesktopBrowserManager {
     return this.pool.get(this.activeViewId) || null;
   }
 
+  public isRegisteredWebContents(webContents: Electron.WebContents): boolean {
+    for (const entry of this.pool.values()) {
+      if (!entry.view.webContents.isDestroyed() && entry.view.webContents === webContents) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private sendEvent(event: BrowserEvent) {
     const mainWindow = this.getMainWindow();
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -993,14 +1002,33 @@ export class DesktopBrowserManager {
       const cleanSnippet = selectionText.trim();
       const description = cleanSnippet.length > 160 ? `${cleanSnippet.slice(0, 160)}…` : cleanSnippet;
 
-      // Format as HTML blockquote + attribution link so CanvasViewer renders formatted HTML cleanly
-      const escapedSnippet = cleanSnippet
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/\n/g, '<br />');
+      const escapeHtml = (value: string) =>
+        value
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
 
-      const formattedContent = `<blockquote style="border-left: 3px solid var(--primary, #f08a59); padding-left: 1rem; margin: 1rem 0; font-style: italic; color: var(--text-secondary);"><p>${escapedSnippet}</p></blockquote><p style="font-size: 0.85em; color: var(--text-muted); margin-top: 1rem;">— Captured from <a href="${encodeURI(pageUrl)}" target="_blank" rel="noopener noreferrer" style="color: var(--primary, #f08a59); text-decoration: underline;">${sourceDisplay}</a> on ${dateStr}</p>`;
+      // Format as HTML blockquote + attribution link so CanvasViewer renders formatted HTML cleanly
+      const escapedSnippet = escapeHtml(cleanSnippet).replace(/\n/g, '<br />');
+      const escapedSourceDisplay = escapeHtml(sourceDisplay);
+
+      let safeHref: string | null = null;
+      try {
+        const parsed = new URL(pageUrl);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          safeHref = escapeHtml(parsed.toString());
+        }
+      } catch {
+        safeHref = null;
+      }
+
+      const sourceMarkup = safeHref
+        ? `<a href="${safeHref}" target="_blank" rel="noopener noreferrer" style="color: var(--primary, #f08a59); text-decoration: underline;">${escapedSourceDisplay}</a>`
+        : escapedSourceDisplay;
+
+      const formattedContent = `<blockquote style="border-left: 3px solid var(--primary, #f08a59); padding-left: 1rem; margin: 1rem 0; font-style: italic; color: var(--text-secondary);"><p>${escapedSnippet}</p></blockquote><p style="font-size: 0.85em; color: var(--text-muted); margin-top: 1rem;">— Captured from ${sourceMarkup} on ${escapeHtml(dateStr)}</p>`;
 
       const resource = this.dbManager.resources.saveText({
         userId: activeUserId,

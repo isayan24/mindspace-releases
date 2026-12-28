@@ -2,16 +2,19 @@ import { ipcMain } from 'electron';
 import type { DatabaseManager } from './database';
 import type { MediaManager } from '../media/media-manager';
 import type { SyncWorker } from '../sync/sync-worker';
+import type { GuardedIpcMain } from '../ipc-security';
 
 export interface DatabaseIpcOptions {
   mediaManager?: MediaManager;
   syncWorker?: SyncWorker;
   clearCookies?: () => Promise<void>;
+  ipc?: GuardedIpcMain;
 }
 
 export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseIpcOptions): void {
+  const ipc: GuardedIpcMain = options?.ipc ?? ipcMain;
   // Database Status
-  ipcMain.handle('desktop:db:status', async () => {
+  ipc.handle('desktop:db:status', async () => {
     if (!dbManager.isOpen()) {
       return {
         isOpen: false,
@@ -41,7 +44,7 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
   };
 
   // User Session Management
-  ipcMain.handle('desktop:auth:switch-user', async (_event, userId: unknown) => {
+  ipc.handle('desktop:auth:switch-user', async (_event, userId: unknown) => {
     if (typeof userId !== 'string' || !userId) {
       throw new Error('Valid userId is required to switch user');
     }
@@ -57,7 +60,7 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     });
   });
 
-  ipcMain.handle('desktop:auth:sign-out', async (_event, signOutOptions?: unknown) => {
+  ipc.handle('desktop:auth:sign-out', async (_event, signOutOptions?: unknown) => {
     return serializeUserLifecycle(async () => {
       const purgeData = Boolean(
         signOutOptions && typeof signOutOptions === 'object' && (signOutOptions as { purgeData?: boolean }).purgeData
@@ -92,27 +95,34 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     });
   });
 
-  ipcMain.handle('desktop:auth:get-active-user', async () => {
+  ipc.handle('desktop:auth:get-active-user', async () => {
     return dbManager.getActiveUserId();
   });
 
   // Workspaces
-  ipcMain.handle('desktop:db:workspaces:list', async () => {
+  ipc.handle('desktop:db:workspaces:list', async () => {
     if (!dbManager.isOpen()) return [];
     return dbManager.workspaces.list();
   });
 
-  ipcMain.handle('desktop:db:workspaces:get', async (_event, id: unknown) => {
+  ipc.handle('desktop:db:workspaces:get', async (_event, id: unknown) => {
     if (!dbManager.isOpen() || typeof id !== 'string') return null;
     return dbManager.workspaces.get(id);
   });
 
-  ipcMain.handle('desktop:db:workspaces:create', async (_event, data: unknown) => {
+  ipc.handle('desktop:db:workspaces:create', async (_event, data: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (!data || typeof data !== 'object') {
       throw new Error('Invalid workspace data payload');
     }
-    const d = data as { id?: string; userId?: string; name: string; slug?: string };
+    const d = data as {
+      id?: string;
+      userId?: string;
+      name: string;
+      slug?: string;
+      icon?: string | null;
+      color?: string | null;
+    };
     if (!d.name || typeof d.name !== 'string') {
       throw new Error('Workspace name is required');
     }
@@ -121,10 +131,12 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
       userId: d.userId || dbManager.getActiveUserId() || 'default-user',
       name: d.name,
       slug: d.slug,
+      icon: d.icon,
+      color: d.color,
     });
   });
 
-  ipcMain.handle('desktop:db:workspaces:update', async (_event, id: unknown, data: unknown) => {
+  ipc.handle('desktop:db:workspaces:update', async (_event, id: unknown, data: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (typeof id !== 'string' || !data || typeof data !== 'object') {
       throw new Error('Invalid update workspace payload');
@@ -135,23 +147,23 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     );
   });
 
-  ipcMain.handle('desktop:db:workspaces:delete', async (_event, id: unknown) => {
+  ipc.handle('desktop:db:workspaces:delete', async (_event, id: unknown) => {
     if (!dbManager.isOpen() || typeof id !== 'string') return false;
     return dbManager.workspaces.delete(id);
   });
 
   // Nodes (Containers)
-  ipcMain.handle('desktop:db:nodes:list', async (_event, workspaceId: unknown) => {
+  ipc.handle('desktop:db:nodes:list', async (_event, workspaceId: unknown) => {
     if (!dbManager.isOpen() || typeof workspaceId !== 'string') return [];
     return dbManager.nodes.list(workspaceId);
   });
 
-  ipcMain.handle('desktop:db:nodes:get', async (_event, id: unknown) => {
+  ipc.handle('desktop:db:nodes:get', async (_event, id: unknown) => {
     if (!dbManager.isOpen() || typeof id !== 'string') return null;
     return dbManager.nodes.get(id);
   });
 
-  ipcMain.handle('desktop:db:nodes:create', async (_event, data: unknown) => {
+  ipc.handle('desktop:db:nodes:create', async (_event, data: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (!data || typeof data !== 'object') {
       throw new Error('Invalid node data payload');
@@ -162,6 +174,8 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
       workspaceId: string;
       parentNodeId?: string | null;
       name: string;
+      icon?: string | null;
+      color?: string | null;
       nodeType?: 'MANUAL' | 'SOURCE_GROUP';
       sourceGroupKey?: string | null;
       sortOrder?: number;
@@ -175,13 +189,15 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
       workspaceId: d.workspaceId,
       parentNodeId: d.parentNodeId ?? null,
       name: d.name,
+      icon: d.icon,
+      color: d.color,
       nodeType: d.nodeType,
       sourceGroupKey: d.sourceGroupKey,
       sortOrder: d.sortOrder,
     });
   });
 
-  ipcMain.handle('desktop:db:nodes:update', async (_event, id: unknown, data: unknown) => {
+  ipc.handle('desktop:db:nodes:update', async (_event, id: unknown, data: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (typeof id !== 'string' || !data || typeof data !== 'object') {
       throw new Error('Invalid update node payload');
@@ -190,7 +206,7 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     return dbManager.nodes.update(id, d);
   });
 
-  ipcMain.handle('desktop:db:nodes:move', async (_event, id: unknown, parentNodeId: unknown, workspaceId?: unknown) => {
+  ipc.handle('desktop:db:nodes:move', async (_event, id: unknown, parentNodeId: unknown, workspaceId?: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (typeof id !== 'string') throw new Error('Invalid node id');
     const targetParent = typeof parentNodeId === 'string' ? parentNodeId : null;
@@ -198,7 +214,7 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     return dbManager.nodes.move(id, targetParent, targetWorkspace);
   });
 
-  ipcMain.handle('desktop:db:nodes:reorder', async (_event, id: unknown, sortOrder: unknown) => {
+  ipc.handle('desktop:db:nodes:reorder', async (_event, id: unknown, sortOrder: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (typeof id !== 'string' || typeof sortOrder !== 'number') {
       throw new Error('Invalid reorder payload');
@@ -206,13 +222,13 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     return dbManager.nodes.reorder(id, sortOrder);
   });
 
-  ipcMain.handle('desktop:db:nodes:delete', async (_event, id: unknown) => {
+  ipc.handle('desktop:db:nodes:delete', async (_event, id: unknown) => {
     if (!dbManager.isOpen() || typeof id !== 'string') return false;
     return dbManager.nodes.delete(id);
   });
 
   // Resources
-  ipcMain.handle('desktop:db:resources:list', async (_event, params: unknown) => {
+  ipc.handle('desktop:db:resources:list', async (_event, params: unknown) => {
     if (!dbManager.isOpen()) return [];
     const p = (params && typeof params === 'object' ? params : {}) as {
       workspaceId?: string | null;
@@ -221,12 +237,12 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     return dbManager.resources.list(p);
   });
 
-  ipcMain.handle('desktop:db:resources:get', async (_event, id: unknown) => {
+  ipc.handle('desktop:db:resources:get', async (_event, id: unknown) => {
     if (!dbManager.isOpen() || typeof id !== 'string') return null;
     return dbManager.resources.get(id);
   });
 
-  ipcMain.handle('desktop:db:resources:save-url', async (_event, data: unknown) => {
+  ipc.handle('desktop:db:resources:save-url', async (_event, data: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (!data || typeof data !== 'object') throw new Error('Invalid save-url payload');
     const d = data as {
@@ -252,7 +268,7 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     });
   });
 
-  ipcMain.handle('desktop:db:resources:save-text', async (_event, data: unknown) => {
+  ipc.handle('desktop:db:resources:save-text', async (_event, data: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (!data || typeof data !== 'object') throw new Error('Invalid save-text payload');
     const d = data as {
@@ -278,7 +294,7 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     });
   });
 
-  ipcMain.handle('desktop:db:resources:update', async (_event, id: unknown, data: unknown) => {
+  ipc.handle('desktop:db:resources:update', async (_event, id: unknown, data: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (typeof id !== 'string' || !data || typeof data !== 'object') {
       throw new Error('Invalid update resource payload');
@@ -292,7 +308,7 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     });
   });
 
-  ipcMain.handle('desktop:db:resources:move', async (_event, id: unknown, workspaceId: unknown, parentNodeId: unknown) => {
+  ipc.handle('desktop:db:resources:move', async (_event, id: unknown, workspaceId: unknown, parentNodeId: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (typeof id !== 'string') throw new Error('Invalid resource id');
     const targetWs = typeof workspaceId === 'string' ? workspaceId : null;
@@ -300,7 +316,7 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     return dbManager.resources.move(id, targetWs, targetParent);
   });
 
-  ipcMain.handle('desktop:db:resources:reorder', async (_event, id: unknown, sortOrder: unknown) => {
+  ipc.handle('desktop:db:resources:reorder', async (_event, id: unknown, sortOrder: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (typeof id !== 'string' || typeof sortOrder !== 'number') {
       throw new Error('Invalid resource reorder payload');
@@ -308,19 +324,19 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     return dbManager.resources.reorder(id, sortOrder);
   });
 
-  ipcMain.handle('desktop:db:resources:delete', async (_event, id: unknown) => {
+  ipc.handle('desktop:db:resources:delete', async (_event, id: unknown) => {
     if (!dbManager.isOpen() || typeof id !== 'string') return false;
     return dbManager.resources.delete(id);
   });
 
   // Outbox / Sync status
-  ipcMain.handle('desktop:db:outbox:list', async (_event, limit?: unknown) => {
+  ipc.handle('desktop:db:outbox:list', async (_event, limit?: unknown) => {
     if (!dbManager.isOpen()) return [];
     const l = typeof limit === 'number' ? limit : 100;
     return dbManager.outbox.listPending(l);
   });
 
-  ipcMain.handle('desktop:db:outbox:pending-count', async () => {
+  ipc.handle('desktop:db:outbox:pending-count', async () => {
     if (!dbManager.isOpen()) return 0;
     return dbManager.outbox.getPendingCount();
   });
@@ -338,11 +354,11 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     return dbManager.seed(payload);
   };
 
-  ipcMain.handle('desktop:db:bootstrap:seed', handleSeed);
-  ipcMain.handle('desktop:db:seed', handleSeed);
+  ipc.handle('desktop:db:bootstrap:seed', handleSeed);
+  ipc.handle('desktop:db:seed', handleSeed);
 
   // Active User session helpers
-  ipcMain.handle('desktop:db:set-active-user', async (_event, userId: unknown) => {
+  ipc.handle('desktop:db:set-active-user', async (_event, userId: unknown) => {
     if (typeof userId === 'string' && userId) {
       dbManager.setActiveUserId(userId);
       return true;
@@ -350,22 +366,22 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     return false;
   });
 
-  ipcMain.handle('desktop:db:get-active-user', async () => {
+  ipc.handle('desktop:db:get-active-user', async () => {
     return dbManager.getActiveUserId();
   });
 
   // Annotations
-  ipcMain.handle('desktop:db:annotations:list-by-url', async (_event, url: unknown) => {
+  ipc.handle('desktop:db:annotations:list-by-url', async (_event, url: unknown) => {
     if (!dbManager.isOpen() || typeof url !== 'string') return [];
     return dbManager.annotations.listByUrl(url);
   });
 
-  ipcMain.handle('desktop:db:annotations:list-by-resource', async (_event, resourceId: unknown) => {
+  ipc.handle('desktop:db:annotations:list-by-resource', async (_event, resourceId: unknown) => {
     if (!dbManager.isOpen() || typeof resourceId !== 'string') return [];
     return dbManager.annotations.listByResource(resourceId);
   });
 
-  ipcMain.handle('desktop:db:annotations:create', async (_event, data: unknown) => {
+  ipc.handle('desktop:db:annotations:create', async (_event, data: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     const userId = dbManager.getActiveUserId();
     if (!userId) throw new Error('No active user logged in');
@@ -373,7 +389,7 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     return dbManager.annotations.create(data as any, userId);
   });
 
-  ipcMain.handle('desktop:db:annotations:update', async (_event, id: unknown, data: unknown) => {
+  ipc.handle('desktop:db:annotations:update', async (_event, id: unknown, data: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     const userId = dbManager.getActiveUserId();
     if (!userId) throw new Error('No active user logged in');
@@ -383,14 +399,14 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     return dbManager.annotations.update(id, data as any, userId);
   });
 
-  ipcMain.handle('desktop:db:annotations:delete', async (_event, id: unknown) => {
+  ipc.handle('desktop:db:annotations:delete', async (_event, id: unknown) => {
     if (!dbManager.isOpen() || typeof id !== 'string') return false;
     const userId = dbManager.getActiveUserId();
     if (!userId) throw new Error('No active user logged in');
     return dbManager.annotations.delete(id, userId);
   });
 
-  ipcMain.handle('desktop:db:annotations:link-to-resource', async (_event, url: unknown, resourceId: unknown) => {
+  ipc.handle('desktop:db:annotations:link-to-resource', async (_event, url: unknown, resourceId: unknown) => {
     if (!dbManager.isOpen() || typeof url !== 'string' || typeof resourceId !== 'string') return 0;
     const userId = dbManager.getActiveUserId();
     if (!userId) throw new Error('No active user logged in');
@@ -398,7 +414,7 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
   });
 
   // Batch Operations
-  ipcMain.handle('desktop:db:batch:move', async (_event, data: unknown) => {
+  ipc.handle('desktop:db:batch:move', async (_event, data: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (!data || typeof data !== 'object') {
       throw new Error('Invalid batch move payload');
@@ -406,7 +422,7 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
     return dbManager.batchMove(data as any);
   });
 
-  ipcMain.handle('desktop:db:batch:delete', async (_event, data: unknown) => {
+  ipc.handle('desktop:db:batch:delete', async (_event, data: unknown) => {
     if (!dbManager.isOpen()) throw new Error('Database not open');
     if (!data || typeof data !== 'object') {
       throw new Error('Invalid batch delete payload');
@@ -415,12 +431,12 @@ export function setupDatabaseIpc(dbManager: DatabaseManager, options?: DatabaseI
   });
 
   // Scratchpads
-  ipcMain.handle('desktop:db:scratchpad:get', async (_event, workspaceId: unknown) => {
+  ipc.handle('desktop:db:scratchpad:get', async (_event, workspaceId: unknown) => {
     if (!dbManager.isOpen() || typeof workspaceId !== 'string') return null;
     return dbManager.scratchpads.get(workspaceId);
   });
 
-  ipcMain.handle('desktop:db:scratchpad:save', async (_event, workspaceId: unknown, data: unknown) => {
+  ipc.handle('desktop:db:scratchpad:save', async (_event, workspaceId: unknown, data: unknown) => {
     if (!dbManager.isOpen() || typeof workspaceId !== 'string') throw new Error('Database not open');
     const userId = dbManager.getActiveUserId();
     if (!userId) throw new Error('No active user logged in');

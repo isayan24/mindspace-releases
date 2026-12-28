@@ -267,8 +267,12 @@ export class MediaManager {
     const activeUserId = this.dbManager.getActiveUserId();
     const object = this.dbManager.objects.get(idOrObjectId);
 
-    // Case 1: Local file specified in object record exists on disk
-    if (object?.local_path && fs.existsSync(object.local_path)) {
+    // Case 1: Local file specified in object record exists on disk (scoped to active user)
+    if (
+      object?.local_path &&
+      (!activeUserId || object.user_id === activeUserId) &&
+      fs.existsSync(object.local_path)
+    ) {
       try {
         return await net.fetch(`file://${path.resolve(object.local_path)}`);
       } catch (err) {
@@ -276,30 +280,23 @@ export class MediaManager {
       }
     }
 
-    // Case 2: Check user media directories for any matching local file
+    // Case 2: Check strictly the active user's media directory for an exact object-ID stem match
+    const matchesObjectIdStem = (filename: string, targetId: string): boolean => {
+      const extIdx = filename.lastIndexOf('.');
+      const stem = extIdx > 0 ? filename.slice(0, extIdx) : filename;
+      return stem === targetId;
+    };
+
     const searchDirs = activeUserId ? [this.getUserMediaDir(activeUserId)] : [];
-    try {
-      if (fs.existsSync(this.baseDir)) {
-        const subDirs = fs
-          .readdirSync(this.baseDir, { withFileTypes: true })
-          .filter((d) => d.isDirectory())
-          .map((d) => path.join(this.baseDir, d.name));
-        for (const sd of subDirs) {
-          if (!searchDirs.includes(sd)) searchDirs.push(sd);
-        }
-      }
-    } catch {
-      // Ignore directory enumeration errors
-    }
 
     for (const dir of searchDirs) {
       if (fs.existsSync(dir)) {
         try {
-          const matchingFiles = fs.readdirSync(dir).filter((f) => f.startsWith(idOrObjectId));
+          const matchingFiles = fs.readdirSync(dir).filter((f) => matchesObjectIdStem(f, idOrObjectId));
           if (matchingFiles.length > 0 && matchingFiles[0]) {
             const foundPath = path.join(dir, matchingFiles[0]);
             if (object && !object.local_path) {
-              this.dbManager.objects.updateStatus(object.id, 'SYNCED', { localPath: foundPath });
+              this.dbManager.objects.updateStatus(object.id, object.upload_status, { localPath: foundPath });
             }
             return await net.fetch(`file://${path.resolve(foundPath)}`);
           }
@@ -321,7 +318,7 @@ export class MediaManager {
         }
         for (const dir of searchDirs) {
           try {
-            const match = fs.readdirSync(dir).find((f) => f.startsWith(resource.object_id!));
+            const match = fs.readdirSync(dir).find((f) => matchesObjectIdStem(f, resource.object_id!));
             if (match) {
               const foundPath = path.join(dir, match);
               return await net.fetch(`file://${path.resolve(foundPath)}`);

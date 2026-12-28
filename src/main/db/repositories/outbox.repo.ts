@@ -106,13 +106,13 @@ export class OutboxRepository {
     `).run(entityType, entityId);
   }
 
-  public retryFailed(force = false, maxAttempts = 5): number {
+  public retryFailed(force = false, maxAttempts = 5, emitMutation = true): number {
     const query = force
       ? `UPDATE sync_outbox SET status = 'PENDING', error_message = NULL WHERE status = 'FAILED'`
       : `UPDATE sync_outbox SET status = 'PENDING', error_message = NULL WHERE status = 'FAILED' AND attempts < ?`;
     const stmt = this.db.prepare(query);
     const result = force ? stmt.run() : stmt.run(maxAttempts);
-    if (result.changes > 0) {
+    if (result.changes > 0 && emitMutation) {
       this.onMutation?.();
     }
     return result.changes;

@@ -61,9 +61,9 @@ export class AnnotationsRepository {
 
     this.updateStmt = this.db.prepare(`
       UPDATE annotations
-      SET color = coalesce(?, color),
-          note = coalesce(?, note),
-          resource_id = coalesce(?, resource_id),
+      SET color = CASE WHEN ? = 1 THEN ? ELSE color END,
+          note = CASE WHEN ? = 1 THEN ? ELSE note END,
+          resource_id = CASE WHEN ? = 1 THEN ? ELSE resource_id END,
           updated_at = ?
       WHERE id = ? AND deleted_at IS NULL
     `);
@@ -79,7 +79,7 @@ export class AnnotationsRepository {
       UPDATE annotations
       SET resource_id = ?,
           updated_at = ?
-      WHERE url = ? AND resource_id IS NULL AND deleted_at IS NULL
+      WHERE id = ? AND resource_id IS NULL AND deleted_at IS NULL
     `);
   }
 
@@ -206,8 +206,21 @@ export class AnnotationsRepository {
       updatedAt: now,
     };
 
+    const hasColor = data.color !== undefined;
+    const hasNote = data.note !== undefined;
+    const hasResourceId = data.resourceId !== undefined;
+
     const runTx = this.db.transaction(() => {
-      this.updateStmt.run(data.color ?? null, data.note ?? null, data.resourceId ?? null, now, id);
+      this.updateStmt.run(
+        hasColor ? 1 : 0,
+        hasColor ? data.color! : null,
+        hasNote ? 1 : 0,
+        hasNote ? data.note! : null,
+        hasResourceId ? 1 : 0,
+        hasResourceId ? data.resourceId! : null,
+        now,
+        id
+      );
 
       this.outbox.recordOperation({
         userId,
@@ -259,9 +272,8 @@ export class AnnotationsRepository {
 
     const now = Date.now();
     const runTx = this.db.transaction(() => {
-      this.linkToResourceStmt.run(resourceId, now, url);
-
       for (const ann of matching) {
+        this.linkToResourceStmt.run(resourceId, now, ann.id);
         this.outbox.recordOperation({
           userId,
           entityType: 'annotation',

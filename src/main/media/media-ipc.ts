@@ -1,6 +1,7 @@
 import { ipcMain } from 'electron';
 import type { MediaManager } from './media-manager';
 import type { DatabaseManager } from '../db/database';
+import type { GuardedIpcMain } from '../ipc-security';
 
 function toNodeBuffer(input: ArrayBuffer | Uint8Array): Buffer {
   if (Buffer.isBuffer(input)) return input;
@@ -10,8 +11,12 @@ function toNodeBuffer(input: ArrayBuffer | Uint8Array): Buffer {
   return Buffer.from(input);
 }
 
-export function setupMediaIpc(mediaManager: MediaManager, dbManager: DatabaseManager): void {
-  ipcMain.handle(
+export function setupMediaIpc(
+  mediaManager: MediaManager,
+  dbManager: DatabaseManager,
+  ipc: GuardedIpcMain = ipcMain,
+): void {
+  ipc.handle(
     'desktop:media:save-object',
     async (
       _event,
@@ -39,7 +44,7 @@ export function setupMediaIpc(mediaManager: MediaManager, dbManager: DatabaseMan
     }
   );
 
-  ipcMain.handle(
+  ipc.handle(
     'desktop:media:save-image',
     async (
       _event,
@@ -75,7 +80,7 @@ export function setupMediaIpc(mediaManager: MediaManager, dbManager: DatabaseMan
     }
   );
 
-  ipcMain.handle(
+  ipc.handle(
     'desktop:media:save-file',
     async (
       _event,
@@ -117,19 +122,19 @@ export function setupMediaIpc(mediaManager: MediaManager, dbManager: DatabaseMan
     }
   );
 
-  ipcMain.handle('desktop:media:open-in-system-app', async (_event, objectIdOrResourceId: string) => {
+  ipc.handle('desktop:media:open-in-system-app', async (_event, objectIdOrResourceId: string) => {
     if (typeof objectIdOrResourceId !== 'string') {
       return { success: false, error: 'Invalid object ID' };
     }
     return mediaManager.openInSystemApp(objectIdOrResourceId);
   });
 
-  ipcMain.handle('desktop:media:get-url', async (_event, objectId: string) => {
+  ipc.handle('desktop:media:get-url', async (_event, objectId: string) => {
     if (typeof objectId !== 'string') return null;
     return `saveme-media://${objectId}`;
   });
 
-  ipcMain.handle('desktop:media:clear-cache', async () => {
+  ipc.handle('desktop:media:clear-cache', async () => {
     return mediaManager.clearCache();
   });
 }

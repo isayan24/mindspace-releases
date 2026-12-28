@@ -58,6 +58,21 @@ export function isNetworkError(err: unknown): boolean {
   return false;
 }
 
+const MAX_MEDIA_UPLOAD_RETRIES = 5;
+const MEDIA_RETRY_BASE_MS = 30_000;
+const MEDIA_RETRY_MAX_MS = 15 * 60_000;
+const MAX_OUTBOX_DRAIN_BATCHES = 50;
+
+interface MediaRetryState {
+  attempts: number;
+  nextRetryAt: number;
+  permanent?: boolean;
+}
+
+function isPermanentHttpStatus(status: number): boolean {
+  return status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 408 && status !== 429;
+}
+
 export class SyncWorker {
   private dbManager: DatabaseManager;
   private mediaManager?: MediaManager;
@@ -81,6 +96,9 @@ export class SyncWorker {
   private debounceTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private initialSyncTimer: NodeJS.Timeout | null = null;
+  private userSwitchedTimer: NodeJS.Timeout | null = null;
+
+  private mediaRetryState = new Map<string, MediaRetryState>();
 
   private isStarted = false;
   private mutationListener: (() => void) | null = null;
@@ -104,8 +122,13 @@ export class SyncWorker {
     // Listen to user switched events to reset sync state
     this.dbManager.on('user-switched', () => {
       this.reloadStateForUser();
+      if (this.userSwitchedTimer) {
+        clearTimeout(this.userSwitchedTimer);
+        this.userSwitchedTimer = null;
+      }
       if (this.isStarted) {
-        setTimeout(() => {
+        this.userSwitchedTimer = setTimeout(() => {
+          this.userSwitchedTimer = null;
           this.triggerSync();
         }, 1_000);
       }
@@ -122,6 +145,7 @@ export class SyncWorker {
     this.lastError = null;
     this.isSyncing = false;
     this.pendingSyncAgain = false;
+    this.mediaRetryState.clear();
     this.notifyState();
   }
 
@@ -176,6 +200,10 @@ export class SyncWorker {
     if (this.initialSyncTimer) {
       clearTimeout(this.initialSyncTimer);
       this.initialSyncTimer = null;
+    }
+    if (this.userSwitchedTimer) {
+      clearTimeout(this.userSwitchedTimer);
+      this.userSwitchedTimer = null;
     }
     if (this.mutationListener) {
       this.dbManager.off('mutation', this.mutationListener);
@@ -342,9 +370,9 @@ export class SyncWorker {
   }
 
   private async executeSyncPass(forceRetry: boolean, startingUserId: string): Promise<void> {
-    // Reset failed operations so they can be retried (force all on manual trigger, or attempts < 5 periodically)
+    // Reset failed operations so they can be retried (suppress mutation event to prevent self-trigger loop)
     try {
-      this.dbManager.outbox.retryFailed(forceRetry);
+      this.dbManager.outbox.retryFailed(forceRetry, 5, false);
     } catch (e) {
       console.warn('[SyncWorker] Failed to reset failed outbox operations:', e);
     }
@@ -395,7 +423,7 @@ export class SyncWorker {
       if (!this.ensureActiveSession(signal, startingUserId)) return;
 
       // 1. Push Phase: Upload pending binary media first, then push outbox operations
-      await this.pushPendingMedia(signal, startingUserId);
+      await this.pushPendingMedia(signal, startingUserId, forceRetry);
       if (!this.ensureActiveSession(signal, startingUserId)) return;
 
       await this.pushPendingOperations(signal, startingUserId);
@@ -414,12 +442,6 @@ export class SyncWorker {
         type: 'synced',
         timestamp: this.lastSyncAt,
       });
-
-      // If another mutation arrived while syncing, run once more
-      if (this.pendingSyncAgain) {
-        this.pendingSyncAgain = false;
-        this.schedulePush();
-      }
     } catch (err: any) {
       if (err?.name === 'AbortError' || !this.ensureActiveSession(signal, startingUserId)) {
         console.log('[SyncWorker] Sync aborted or session changed.');
@@ -449,6 +471,14 @@ export class SyncWorker {
       });
     } finally {
       const wasActive = this.isSyncing || this.isWaking;
+      const shouldScheduleAgain =
+        this.pendingSyncAgain &&
+        this.isStarted &&
+        this.isOnline &&
+        !signal?.aborted &&
+        this.ensureActiveSession(signal, startingUserId);
+      this.pendingSyncAgain = false;
+
       if (this.coldStartTimer) {
         clearTimeout(this.coldStartTimer);
         this.coldStartTimer = null;
@@ -459,12 +489,67 @@ export class SyncWorker {
       if (wasActive) {
         this.notifyState();
       }
+      if (shouldScheduleAgain) {
+        this.schedulePush();
+      }
     }
   }
 
-  private async pushPendingMedia(signal: AbortSignal | undefined, startingUserId: string): Promise<void> {
+  private recordMediaUploadFailure(objectId: string, status?: number, forcePermanent = false): void {
+    const prev = this.mediaRetryState.get(objectId);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    const permanent = forcePermanent || (status !== undefined && isPermanentHttpStatus(status));
+
+    if (permanent || attempts >= MAX_MEDIA_UPLOAD_RETRIES) {
+      this.mediaRetryState.set(objectId, {
+        attempts,
+        nextRetryAt: Number.POSITIVE_INFINITY,
+        permanent,
+      });
+      this.dbManager.objects.updateStatus(objectId, 'FAILED');
+      return;
+    }
+
+    const baseDelay = Math.min(MEDIA_RETRY_BASE_MS * Math.pow(2, attempts - 1), MEDIA_RETRY_MAX_MS);
+    const jitter = baseDelay * (0.8 + Math.random() * 0.4);
+    this.mediaRetryState.set(objectId, {
+      attempts,
+      nextRetryAt: Date.now() + Math.round(jitter),
+      permanent: false,
+    });
+    this.dbManager.objects.updateStatus(objectId, 'FAILED');
+  }
+
+  private async pushPendingMedia(
+    signal: AbortSignal | undefined,
+    startingUserId: string,
+    forceRetry = false
+  ): Promise<void> {
     if (!this.ensureActiveSession(signal, startingUserId)) return;
-    const pendingObjects = this.dbManager.objects.listPendingUploads(10);
+
+    if (forceRetry) {
+      this.mediaRetryState.clear();
+    }
+
+    const now = Date.now();
+    const skipFailedIds = forceRetry
+      ? []
+      : Array.from(this.mediaRetryState.entries())
+          .filter(([, retry]) => retry.permanent || now < retry.nextRetryAt)
+          .map(([id]) => id);
+    const localObjects = this.dbManager.objects.listPendingUploads(10);
+    const failedObjects = this.dbManager.objects.listFailedUploads(10, skipFailedIds);
+    const seen = new Set<string>();
+    const pendingObjects = [...localObjects, ...failedObjects].filter((obj) => {
+      if (seen.has(obj.id)) return false;
+      seen.add(obj.id);
+      if (forceRetry) return true;
+      const retry = this.mediaRetryState.get(obj.id);
+      if (!retry) return true;
+      if (retry.permanent) return false;
+      return now >= retry.nextRetryAt;
+    });
+
     if (pendingObjects.length === 0) return;
 
     const cookie = await this.getCookieHeader();
@@ -501,8 +586,11 @@ export class SyncWorker {
         if (!presignRes.ok) {
           const errText = await presignRes.text();
           console.error(
-            `[SyncWorker] Failed to get presigned upload URL for object ${obj.id}: ${errText}`
+            `[SyncWorker] Failed to get presigned upload URL for object ${obj.id} (${presignRes.status}): ${errText}`
           );
+          if (this.ensureActiveSession(signal, startingUserId)) {
+            this.recordMediaUploadFailure(obj.id, presignRes.status);
+          }
           continue;
         }
 
@@ -526,13 +614,14 @@ export class SyncWorker {
             `[SyncWorker] S3 PUT failed for object ${obj.id}: ${s3Res.status} ${s3Res.statusText}`
           );
           if (this.ensureActiveSession(signal, startingUserId)) {
-            this.dbManager.objects.updateStatus(obj.id, 'FAILED');
+            this.recordMediaUploadFailure(obj.id, s3Res.status);
           }
           continue;
         }
 
         // 3. Update local object status to SYNCED
         if (!this.ensureActiveSession(signal, startingUserId)) return;
+        this.mediaRetryState.delete(obj.id);
         this.dbManager.objects.updateStatus(obj.id, 'SYNCED', {
           bucket: presignData.bucket,
           objectKey: presignData.objectKey,
@@ -541,14 +630,15 @@ export class SyncWorker {
       } catch (err: any) {
         if (err?.name === 'AbortError' || signal?.aborted || isNetworkError(err)) throw err;
         console.error(`[SyncWorker] Error uploading binary object ${obj.id}:`, err);
+        if (this.ensureActiveSession(signal, startingUserId)) {
+          this.recordMediaUploadFailure(obj.id);
+        }
       }
     }
   }
 
   private async pushPendingOperations(signal: AbortSignal | undefined, startingUserId: string): Promise<void> {
     if (!this.ensureActiveSession(signal, startingUserId)) return;
-    const pending = this.dbManager.outbox.listPending(50);
-    if (pending.length === 0) return;
 
     const cookie = await this.getCookieHeader();
     if (!cookie || !this.ensureActiveSession(signal, startingUserId)) {
@@ -556,67 +646,81 @@ export class SyncWorker {
       return;
     }
 
-    const operations = pending.map((op) => {
-      let parsedPayload = {};
-      try {
-        parsedPayload = JSON.parse(op.payload);
-      } catch {
-        parsedPayload = {};
-      }
-      return {
-        opId: op.id,
-        entityType: op.entity_type,
-        entityId: op.entity_id,
-        operation: op.operation,
-        payload: parsedPayload,
-        clientTimestamp: op.created_at,
-      };
-    });
+    for (let batchIdx = 0; batchIdx < MAX_OUTBOX_DRAIN_BATCHES; batchIdx++) {
+      if (!this.ensureActiveSession(signal, startingUserId)) return;
+      const pending = this.dbManager.outbox.listPending(50);
+      if (pending.length === 0) return;
 
-    const chunks = chunkOperationsByByteSize(operations);
-    console.log(
-      `[SyncWorker] Pushing ${operations.length} pending operations in ${chunks.length} chunk(s)...`
-    );
-
-    for (let i = 0; i < chunks.length; i++) {
-      if (signal?.aborted) return;
-      const chunk = chunks[i];
-
-      const res = await fetch(`${this.apiUrl}/api/v1/sync/batch`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Cookie: cookie,
-        },
-        body: JSON.stringify({ operations: chunk }),
-        signal,
+      const operations = pending.map((op) => {
+        let parsedPayload = {};
+        try {
+          parsedPayload = JSON.parse(op.payload);
+        } catch {
+          parsedPayload = {};
+        }
+        return {
+          opId: op.id,
+          entityType: op.entity_type,
+          entityId: op.entity_id,
+          operation: op.operation,
+          payload: parsedPayload,
+          clientTimestamp: op.created_at,
+        };
       });
 
-      if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(`Sync batch failed (${res.status}): ${errText}`);
-      }
+      const chunks = chunkOperationsByByteSize(operations);
+      console.log(
+        `[SyncWorker] Pushing ${operations.length} pending operations in ${chunks.length} chunk(s)...`
+      );
 
-      const body = (await res.json()) as {
-        data?: { processed: Array<{ opId: string; status: string }> };
-      };
-      if (!this.ensureActiveSession(signal, startingUserId)) return;
-      const processed = body?.data?.processed || [];
+      let madeProgress = false;
 
-      const appliedIds: string[] = [];
-      for (const item of processed) {
-        if (item.status === 'APPLIED' || item.status === 'APPLIED_WITH_FALLBACK') {
-          appliedIds.push(item.opId);
-        } else if (item.status === 'FAILED') {
-          this.dbManager.outbox.markFailed(item.opId, 'Server rejected operation');
+      for (let i = 0; i < chunks.length; i++) {
+        if (signal?.aborted) return;
+        const chunk = chunks[i];
+
+        const res = await fetch(`${this.apiUrl}/api/v1/sync/batch`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Cookie: cookie,
+          },
+          body: JSON.stringify({ operations: chunk }),
+          signal,
+        });
+
+        if (!res.ok) {
+          const errText = await res.text();
+          throw new Error(`Sync batch failed (${res.status}): ${errText}`);
+        }
+
+        const body = (await res.json()) as {
+          data?: { processed: Array<{ opId: string; status: string }> };
+        };
+        if (!this.ensureActiveSession(signal, startingUserId)) return;
+        const processed = body?.data?.processed || [];
+
+        const appliedIds: string[] = [];
+        for (const item of processed) {
+          if (item.status === 'APPLIED' || item.status === 'APPLIED_WITH_FALLBACK') {
+            appliedIds.push(item.opId);
+          } else if (item.status === 'FAILED') {
+            this.dbManager.outbox.markFailed(item.opId, 'Server rejected operation');
+            madeProgress = true;
+          }
+        }
+
+        if (appliedIds.length > 0) {
+          this.dbManager.outbox.markApplied(appliedIds);
+          madeProgress = true;
+          console.log(
+            `[SyncWorker] Chunk ${i + 1}/${chunks.length}: marked ${appliedIds.length} operations as applied.`
+          );
         }
       }
 
-      if (appliedIds.length > 0) {
-        this.dbManager.outbox.markApplied(appliedIds);
-        console.log(
-          `[SyncWorker] Chunk ${i + 1}/${chunks.length}: marked ${appliedIds.length} operations as applied.`
-        );
+      if (!madeProgress || pending.length < 50) {
+        return;
       }
     }
   }

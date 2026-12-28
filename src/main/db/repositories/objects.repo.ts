@@ -113,6 +113,20 @@ export class ObjectsRepository {
     return stmt.all(limit) as ObjectRecord[];
   }
 
+  public listFailedUploads(limit = 20, excludeIds: string[] = []): ObjectRecord[] {
+    if (excludeIds.length === 0) {
+      const stmt = this.db.prepare(
+        "SELECT * FROM objects WHERE upload_status = 'FAILED' ORDER BY created_at ASC LIMIT ?"
+      );
+      return stmt.all(limit) as ObjectRecord[];
+    }
+    const placeholders = excludeIds.map(() => '?').join(', ');
+    const stmt = this.db.prepare(
+      `SELECT * FROM objects WHERE upload_status = 'FAILED' AND id NOT IN (${placeholders}) ORDER BY created_at ASC LIMIT ?`
+    );
+    return stmt.all(...excludeIds, limit) as ObjectRecord[];
+  }
+
   public delete(id: string): boolean {
     const stmt = this.db.prepare('DELETE FROM objects WHERE id = ?');
     const result = stmt.run(id);

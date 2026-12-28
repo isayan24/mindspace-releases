@@ -56,12 +56,12 @@ export class ResourcesRepository {
 
     this.updateStmt = this.db.prepare(`
       UPDATE resources
-      SET title = coalesce(?, title),
-          description = coalesce(?, description),
-          text_content = coalesce(?, text_content),
-          url = coalesce(?, url),
-          domain = coalesce(?, domain),
-          metadata = coalesce(?, metadata),
+      SET title = CASE WHEN ? = 1 THEN ? ELSE title END,
+          description = CASE WHEN ? = 1 THEN ? ELSE description END,
+          text_content = CASE WHEN ? = 1 THEN ? ELSE text_content END,
+          url = CASE WHEN ? = 1 THEN ? ELSE url END,
+          domain = CASE WHEN ? = 1 THEN ? ELSE domain END,
+          metadata = CASE WHEN ? = 1 THEN ? ELSE metadata END,
           updated_at = ?
       WHERE id = ? AND deleted_at IS NULL
     `);
@@ -480,12 +480,18 @@ export class ResourcesRepository {
     if (!existing) return null;
 
     const now = Date.now();
-    const newTitle = data.title !== undefined ? data.title.trim() : null;
-    const newDesc = data.description !== undefined ? data.description : null;
-    const newContent = data.content !== undefined ? data.content : null;
-    const newUrl = data.url !== undefined ? data.url : null;
-    const newDomain = data.url !== undefined ? extractDomain(data.url) : null;
-    const newMetadata = data.metadata !== undefined ? (() => {
+    const hasTitle = data.title !== undefined && data.title.trim().length > 0;
+    const hasDesc = data.description !== undefined;
+    const hasContent = data.content !== undefined;
+    const hasUrl = data.url !== undefined;
+    const hasMetadata = data.metadata !== undefined;
+
+    const newTitle = hasTitle ? data.title!.trim() : null;
+    const newDesc = hasDesc ? data.description! : null;
+    const newContent = hasContent ? data.content! : null;
+    const newUrl = hasUrl ? data.url! : null;
+    const newDomain = hasUrl ? extractDomain(data.url!) : null;
+    const newMetadata = hasMetadata ? (() => {
       let current: Record<string, unknown> = {};
       try {
         current = JSON.parse(existing.metadata || '{}');
@@ -495,11 +501,17 @@ export class ResourcesRepository {
 
     return this.db.transaction(() => {
       this.updateStmt.run(
+        hasTitle ? 1 : 0,
         newTitle,
+        hasDesc ? 1 : 0,
         newDesc,
+        hasContent ? 1 : 0,
         newContent,
+        hasUrl ? 1 : 0,
         newUrl,
+        hasUrl ? 1 : 0,
         newDomain,
+        hasMetadata ? 1 : 0,
         newMetadata,
         now,
         id
@@ -511,11 +523,11 @@ export class ResourcesRepository {
         entityId: id,
         operation: 'UPDATE',
         payload: {
-          title: newTitle || existing.title,
-          description: newDesc ?? existing.description,
-          content: newContent ?? existing.text_content,
-          url: newUrl ?? existing.url,
-          ...(newMetadata ? { metadata: JSON.parse(newMetadata) } : {}),
+          title: hasTitle ? newTitle : existing.title,
+          description: hasDesc ? newDesc : existing.description,
+          content: hasContent ? newContent : existing.text_content,
+          url: hasUrl ? newUrl : existing.url,
+          ...(hasMetadata && newMetadata ? { metadata: JSON.parse(newMetadata) } : {}),
         },
       });
 

@@ -694,8 +694,8 @@ class InPageAnnotationEngine {
           </div>
           <button id="mindspace-popover-close" style="background: transparent; border: none; color: #999999; cursor: pointer; font-size: 14px;">✕</button>
         </div>
-        <div class="mindspace-quote-preview">"${exact.slice(0, 80)}${exact.length > 80 ? '…' : ''}"</div>
-        <textarea class="mindspace-textarea" id="mindspace-note-text" placeholder="Add your thought, insight, or summary...">${noteVal}</textarea>
+        <div class="mindspace-quote-preview" id="mindspace-popover-quote"></div>
+        <textarea class="mindspace-textarea" id="mindspace-note-text" placeholder="Add your thought, insight, or summary..."></textarea>
         <div style="display: flex; justify-content: space-between; align-items: center;">
           <div style="display: flex; gap: 4px;">
             <div class="mindspace-color-dot ${selectedColor === 'yellow' ? 'active' : ''}" data-popcolor="yellow" style="background:${COLOR_MAP.yellow.hex}"></div>
@@ -711,8 +711,16 @@ class InPageAnnotationEngine {
       </div>
     `;
 
+    const quoteEl = this.popoverContainer.querySelector('#mindspace-popover-quote') as HTMLElement | null;
+    if (quoteEl) {
+      quoteEl.textContent = `"${exact.slice(0, 80)}${exact.length > 80 ? '…' : ''}"`;
+    }
+
     const textarea = this.popoverContainer.querySelector('#mindspace-note-text') as HTMLTextAreaElement | null;
-    textarea?.focus();
+    if (textarea) {
+      textarea.value = noteVal;
+      textarea.focus();
+    }
 
     textarea?.addEventListener('keydown', (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
